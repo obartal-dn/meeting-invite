@@ -1,4 +1,4 @@
-# meeting-invite
+# meetings-manager
 
 Schedule Outlook / Microsoft 365 meetings from the terminal. Pick people, see everyone's free/busy, and send the invite, either in a TUI or with one-shot commands.
 
@@ -7,23 +7,23 @@ Schedule Outlook / Microsoft 365 meetings from the terminal. Pick people, see ev
 With Homebrew (macOS):
 
 ```sh
-brew install vitalybe/tap/meeting-invite
-meeting-invite login                         # one-time sign-in (device code)
+brew install vitalybe/tap/meetings-manager
+meetings-manager login                         # one-time sign-in (device code)
 ```
 
 From source (requires [Rust](https://rustup.rs)):
 
 ```sh
-./build.sh                                   # builds bin/meeting-invite
-ln -s "$PWD/bin/meeting-invite" ~/bin/meeting-invite   # or anywhere on your PATH
-meeting-invite login                         # one-time sign-in (device code)
+./build.sh                                   # builds bin/meetings-manager
+ln -s "$PWD/bin/meetings-manager" ~/bin/meetings-manager   # or anywhere on your PATH
+meetings-manager login                         # one-time sign-in (device code)
 ```
 
-The token is cached in `~/.cache/meeting-invite/`.
+The token is cached in `~/.cache/meetings-manager/`.
 
 ## TUI
 
-Run `meeting-invite` with no arguments.
+Run `meetings-manager` with no arguments.
 
 | Key | Action |
 |-----|--------|
@@ -58,23 +58,23 @@ The Meeting panel says which mode you are in. Composing a new meeting it is titl
 
 ```sh
 # who is this? (best match first)
-meeting-invite resolve "alice"
+meetings-manager resolve "alice"
 
 # is someone free?
-meeting-invite availability --name alice --start-time "2026-12-08 10:00" --end-time "2026-12-08 12:00"
+meetings-manager availability --name alice --start-time "2026-12-08 10:00" --end-time "2026-12-08 12:00"
 
 # best mutually-free slots (Sun-Thu, you are always included)
-meeting-invite free-slots --attendees alice,bob --duration 30 --days 5 --top 3
+meetings-manager free-slots --attendees alice,bob --duration 30 --days 5 --top 3
 
 # create the meeting and send invites (preview first with --dry-run)
-meeting-invite schedule --title "Sync" --start-time "2026-12-08 10:00" --duration 30 \
+meetings-manager schedule --title "Sync" --start-time "2026-12-08 10:00" --duration 30 \
   --attendees alice,bob --dry-run
 
 # open a prefilled Outlook Web draft instead (nothing is sent until you click Send)
-meeting-invite compose --title "Sync" --start-time "2026-12-08 10:00" --attendees alice
+meetings-manager compose --title "Sync" --start-time "2026-12-08 10:00" --attendees alice
 ```
 
-`schedule` also takes `--location`, `--body` / `--body-file`, `--repeat daily|weekly|biweekly|monthly` with `--count` or `--until` (without either, the series ends 6 months minus a day out, since Outlook rejects longer ones), `--no-teams`, and `--json`. Run `meeting-invite <command> --help` for all options.
+`schedule` also takes `--location`, `--body` / `--body-file`, `--repeat daily|weekly|biweekly|monthly` with `--count` or `--until` (without either, the series ends 6 months minus a day out, since Outlook rejects longer ones), `--no-teams`, and `--json`. Run `meetings-manager <command> --help` for all options.
 
 Names are fuzzy-matched. If one matches several people, the command exits with code 2 and lists them; retry with an email.
 
@@ -85,6 +85,12 @@ Names are fuzzy-matched. If one matches several people, the command exits with c
 | `OUTLOOK_CALENDAR_TENANT_ID` | Entra tenant (defaults to the built-in one) |
 | `OUTLOOK_CALENDAR_CLIENT_ID` | app registration (defaults to the built-in one) |
 
-The building, floor and excluded rooms chosen in the room setup are remembered in `~/.config/meeting-invite/config.json`.
+The building, floor and excluded rooms chosen in the room setup are remembered in `~/.config/meetings-manager/config.json`.
 
 Room buildings and floors come from Graph. Where the tenant leaves them unset, `src/rooms.json` (keyed by Graph room id) fills them in and wins over Graph's value. Edit it and rebuild when rooms change.
+
+## MCP server
+
+`meetings-manager mcp` runs an MCP server over stdio (logs go to stderr). Example client config: `{"command": "meetings-manager", "args": ["mcp"]}`.
+
+Tools: `resolve_person`, `availability`, `free_slots`, `schedule_meeting`, `list_meetings`. `schedule_meeting` sends real invitations when attendees are given (use `dry_run` to preview). The server never starts a login: if you are not signed in, tools return an error asking you to run `meetings-manager login` in a terminal first. Ambiguous names return an error listing the candidates.

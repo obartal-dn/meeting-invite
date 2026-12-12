@@ -1,8 +1,8 @@
-# meeting-invite
+# meetings-manager
 
 ## Releasing
 
-Colleagues install through brew (`vitalybe/tap/meeting-invite`), which builds from a tagged tarball. Code on `main` is not visible to them until a release is cut.
+Colleagues install through brew (`vitalybe/tap/meetings-manager`), which builds from a tagged tarball. Code on `main` is not visible to them until a release is cut.
 
 Every time a commit or merge lands on `main` that changes `src/`, `Cargo.toml` or `Cargo.lock`, release it automatically, without asking:
 

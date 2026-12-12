@@ -1,9 +1,12 @@
-// Remembered choices, in ~/.config/meeting-invite/config.json (best effort: failures are ignored).
+// Remembered choices, in ~/.config/meetings-manager/config.json (best effort: failures are ignored).
 use serde_json::Value;
 use std::path::PathBuf;
 
 fn path() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config/meeting-invite/config.json")
+    let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+    let (new, old) = (home.join(".config/meetings-manager/config.json"), home.join(".config/meeting-invite/config.json"));
+    // ponytail: pre-rename installs keep using the old file; drop once everyone has upgraded
+    if !new.exists() && old.exists() { old } else { new }
 }
 
 fn load() -> Value {
