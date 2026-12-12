@@ -1018,35 +1018,64 @@ impl App {
         out
     }
 
-    /// Text of one block over `rows` rows: the title wrapped, then time, organizer and people count while rows remain.
-    fn block_text(&self, d: NaiveDate, b: &Run, w: usize, rows: usize) -> (Vec<String>, Color) {
-        let color = [Color::Green, Color::Yellow, Color::Red][b.tier.min(2) as usize];
+    /// Text of one block over `rows` rows (without the left pad): the title wrapped, then organizer and people count while rows remain.
+    fn block_text(&self, d: NaiveDate, b: &Run, w: usize, rows: usize) -> Vec<String> {
         let start = WINDOW.0 + b.first as u32 * SLOT;
-        if b.tier == 0 { return (vec!["free".into()], color); }
-        if self.only_mine && !self.is_mine(d, start) { return (vec!["busy".into()], Color::DarkGray); }
-        let Some(title) = &b.title else { return (vec![if b.tier == 1 { "tentative" } else { "busy" }.into()], color) };
+        if b.tier == 0 { return vec!["free".into()]; }
+        if self.only_mine && !self.is_mine(d, start) { return vec!["busy".into()]; }
+        let Some(title) = &b.title else { return vec![if b.tier == 1 { "tentative" } else { "busy" }.into()] };
         let mut l = wrap_title(title, w, rows);
-        let mut extra = vec![format!("{}-{}", hhmm(start), hhmm(start + b.len as u32 * SLOT))];
+        let mut extra = vec![];
         if let Some(m) = self.meeting_on(d, start) {
             if !m.organizer.is_empty() { extra.push(m.organizer.clone()); }
             extra.push(format!("{} people", m.attendees.len() + 1));
         }
         let room = rows.saturating_sub(l.len());
         l.extend(extra.into_iter().take(room));
-        (l, color)
+        l
+    }
+
+    /// Fill kind of a block: None = free, else 0 busy, 1 tentative, 2 mine, 3 dimmed (only mine).
+    fn kind(&self, d: NaiveDate, b: &Run) -> Option<usize> {
+        if b.tier == 0 { return None; }
+        let mine = self.is_mine(d, WINDOW.0 + b.first as u32 * SLOT);
+        Some(if self.only_mine && !mine { 3 } else if mine { 2 } else if b.tier == 1 { 1 } else { 0 })
     }
 
     /// Every row of a day column (SLOTS * n of them): padded text and style, cursor slots highlighted.
+    /// Meetings are filled blocks; with n >= 2 a block followed directly by another ends in a half-height gap strip.
     fn column(&self, c: usize, d: NaiveDate, w: usize, n: usize) -> Vec<(String, Style)> {
         let mut rows = vec![(" ".repeat(w), Style::new()); SLOTS * n];
-        for b in self.blocks(d) {
-            let (lines, color) = self.block_text(d, &b, w, b.len * n);
-            for (i, t) in lines.into_iter().take(b.len * n).enumerate() { rows[b.first * n + i] = (pad(&t, w), Style::new().fg(color)); }
+        let bl = self.blocks(d);
+        let mut prev: Option<(usize, bool)> = None; // kind and shade of the block above
+        let mut gaps = vec![];
+        for (k, b) in bl.iter().enumerate() {
+            let Some(kind) = self.kind(d, b) else {
+                rows[b.first * n] = (pad(&format!(" {}", self.block_text(d, b, w, 1)[0]), w), Style::new().fg(Color::Green));
+                prev = None;
+                continue;
+            };
+            let alt = prev.is_some_and(|(pk, pa)| pk == kind && !pa); // same tint as the neighbour above: flip the shade
+            prev = Some((kind, alt));
+            let (bg, fg) = FILLS[kind];
+            let bg = if alt { lighter(bg) } else { bg };
+            let total = b.len * n;
+            let gap = n >= 2 && bl.get(k + 1).is_some_and(|x| self.kind(d, x).is_some());
+            let text = self.block_text(d, b, w.saturating_sub(1), total - gap as usize);
+            for i in 0..total {
+                rows[b.first * n + i] = if gap && i == total - 1 {
+                    gaps.push(b.first * n + i);
+                    ("\u{2580}".repeat(w), Style::new().fg(bg))
+                } else {
+                    (pad(&format!(" {}", text.get(i).map_or("", String::as_str)), w), Style::new().fg(fg).bg(bg))
+                };
+            }
         }
-        for (r, (_, st)) in rows.iter_mut().enumerate() {
+        for (r, (t, st)) in rows.iter_mut().enumerate() {
             let m = WINDOW.0 + (r / n) as u32 * SLOT;
             if c == self.cur.0 && m >= self.cur.1 && m < self.cur.1 + self.length {
-                *st = st.bg(Color::Blue).fg(Color::White).add_modifier(Modifier::BOLD);
+                if gaps.contains(&r) { *t = " ".repeat(w); }
+                *st = Style::new().fg(Color::White).bg(CURSOR).add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
             }
         }
         rows
@@ -1095,6 +1124,21 @@ impl App {
         }
         Line::styled(format!("{head}{}", ["everyone free", "someone tentative/unknown (no details)", "conflict (no details)"][t]), tint)
     }
+}
+
+/// (fill, text) colors per block kind: busy, tentative, mine, dimmed.
+const FILLS: [(Color, Color); 4] = [
+    (Color::Rgb(74, 31, 38), Color::Rgb(255, 176, 176)),
+    (Color::Rgb(74, 64, 24), Color::Rgb(245, 225, 140)),
+    (Color::Rgb(18, 74, 80), Color::Rgb(150, 235, 240)),
+    (Color::Rgb(38, 42, 50), Color::Rgb(150, 155, 165)),
+];
+const CURSOR: Color = Color::Rgb(37, 99, 235);
+
+/// A slightly lighter shade, so two neighbouring blocks of one tint never fuse.
+fn lighter(c: Color) -> Color {
+    let Color::Rgb(r, g, b) = c else { return c };
+    Color::Rgb(r.saturating_add(22), g.saturating_add(22), b.saturating_add(22))
 }
 
 /// A run of slots in one day column.
@@ -1534,13 +1578,94 @@ mod tests {
         let day = app.days[0];
         let b = app.blocks(day).into_iter().find(|b| b.len == 3).unwrap();
         assert_eq!(b.first, 4);
-        let (lines, _) = app.block_text(day, &b, 14, 6); // N = 2: 3 slots x 2 rows
-        assert_eq!(lines, ["Quarterly", "roadmap review", "with everyone", "11:00-12:30", "Vitaly", "3 people"]);
-        let (lines, _) = app.block_text(day, &b, 14, 2);
+        let lines = app.block_text(day, &b, 14, 6); // N = 2: 3 slots x 2 rows
+        assert_eq!(lines, ["Quarterly", "roadmap review", "with everyone", "Vitaly", "3 people"]);
+        let lines = app.block_text(day, &b, 14, 2);
         assert_eq!(lines, ["Quarterly", "roadmap revie…"]);
         // the grid draws the block over its rows
         let s = render(&mut app, 158, 53);
         assert!(s.contains("Quarterly") && s.contains("3 people") && !s.contains("above"));
+    }
+
+    /// Slots `spec` = (first slot, length, title, tier char) on day 0 as busy/tentative meetings.
+    fn app_with(spec: &[(usize, usize, &str, char)]) -> App {
+        let mut app = fresh();
+        let (mut view, mut titles) = ("0".repeat(SLOTS), vec![String::new(); SLOTS]);
+        for &(first, len, title, t) in spec {
+            for i in first..first + len { view.replace_range(i..i + 1, &t.to_string()); titles[i] = title.into(); }
+        }
+        app.avail = vec![(app.days[0], vec![("you".into(), view, titles)])];
+        app.cur = (2, WINDOW.0); // cursor away from days 0 and 1
+        app
+    }
+
+    #[test]
+    fn blocks_have_no_time_line_and_order_their_rows() {
+        let mut app = busy_app("Quarterly roadmap review");
+        let mut m = sync(&app, false);
+        m.end = m.start + Duration::minutes(90);
+        m.attendees = vec![m.attendees[0].clone()];
+        app.meetings = vec![m];
+        let day = app.days[0];
+        let b = app.blocks(day).into_iter().find(|b| b.len == 3).unwrap();
+        for rows in 1..=6 {
+            let l = app.block_text(day, &b, 40, rows);
+            assert!(l.iter().all(|t| !t.contains("11:00")), "{l:?}");
+            assert_eq!(l, ["Quarterly roadmap review", "Vitaly", "2 people"][..rows.min(3)].to_vec());
+        }
+        assert_eq!(app.block_text(day, &b, 12, 3), ["Quarterly", "roadmap", "review"]);
+        assert_eq!(app.block_text(day, &b, 12, 2), ["Quarterly", "roadmap…"]);
+    }
+
+    #[test]
+    fn back_to_back_blocks_get_a_gap_row_from_n2() {
+        let app = app_with(&[(0, 1, "Alpha", '2'), (1, 1, "Beta", '2'), (3, 2, "Gamma", '1')]);
+        let day = app.days[0];
+        for n in [2usize, 3, 4] {
+            let col = app.column(1, day, 17, n);
+            let gap = |r: usize| col[r].0.chars().all(|c| c == '\u{2580}') && col[r].1.fg == Some(FILLS[0].0) && col[r].1.bg.is_none();
+            assert!(gap(n - 1), "n={n}: last row of Alpha is the gap");
+            assert_eq!(col[0].0.trim(), "Alpha");
+            assert_eq!(col[n].0.trim(), "Beta");
+            assert!(!gap(2 * n - 1), "n={n}: Beta is followed by free, no gap");
+            assert!(col[2 * n].0.contains("free"));
+        }
+        let col = app.column(1, day, 17, 1);
+        assert!(col.iter().all(|(t, _)| !t.contains('\u{2580}')));
+        // same tint, N=1: the shades alternate so the blocks never fuse
+        assert_ne!(col[0].1.bg, col[1].1.bg);
+        assert_eq!(col[0].1.bg, Some(FILLS[0].0));
+    }
+
+    #[test]
+    fn fills_follow_the_tier_and_mine() {
+        let mut app = app_with(&[(0, 1, "Alpha", '2'), (2, 1, "Beta", '1'), (4, 1, "Mine", '2')]);
+        app.meetings = vec![sync(&app, true)]; // 11:00 = slot 4
+        let col = app.column(1, app.days[0], 17, 2);
+        assert_eq!(col[0].1.bg, Some(FILLS[0].0));
+        assert_eq!(col[4].1.bg, Some(FILLS[1].0));
+        assert_eq!(col[8].1.bg, Some(FILLS[2].0));
+        assert_eq!(col[2].1.bg, None); // free: no fill
+        // every cell row is exactly the column width, and the cursor is a different fill
+        assert!(col.iter().all(|(t, _)| t.width() == 17));
+        app.cur = (0, WINDOW.0 + 4 * SLOT);
+        let cur = app.column(0, app.days[0], 17, 2);
+        assert_eq!(cur[8].1.bg, Some(CURSOR));
+        assert!(!FILLS.iter().any(|f| f.0 == CURSOR));
+        assert!(cur[8].1.add_modifier.contains(Modifier::BOLD));
+        assert!(cur.iter().all(|(t, _)| t.width() == 17));
+    }
+
+    #[test]
+    fn free_text_is_padded_like_meeting_text() {
+        let mut app = app_with(&[(0, 1, "Alpha", '2')]);
+        for n in 1..=4 {
+            let col = app.column(1, app.days[0], 17, n);
+            assert_eq!(col[0].0, format!(" {:<16}", "Alpha"));
+            assert_eq!(col[n].0, format!(" {:<16}", "free"));
+        }
+        app.cur = (0, WINDOW.0 + SLOT); // cursor on a free cell keeps the pad
+        assert_eq!(app.column(0, app.days[0], 17, 2)[2].0, format!(" {:<16}", "free"));
     }
 
     #[test]
@@ -1570,11 +1695,15 @@ mod tests {
         let mut app = busy_app("Secret project");
         let day = app.days[0];
         let b = app.blocks(day).into_iter().find(|b| b.len == 3).unwrap();
-        assert!(app.block_text(day, &b, 12, 1).0[0].starts_with("Secret"));
+        assert!(app.block_text(day, &b, 12, 1)[0].starts_with("Secret"));
         app.only_mine = true;
-        assert_eq!(app.block_text(day, &b, 12, 1), (vec!["busy".to_string()], Color::DarkGray));
+        assert_eq!(app.block_text(day, &b, 12, 1), ["busy"]);
+        assert_eq!(app.kind(day, &b), Some(3));
+        let col = app.column(1, day, 17, 2);
+        assert_eq!((col[8].0.trim(), col[8].1.bg), ("busy", Some(FILLS[3].0)));
         app.meetings = vec![sync(&app, true)]; // 11:00 is mine: shown as usual
-        assert!(app.block_text(day, &b, 12, 1).0[0].starts_with("Secret"));
+        assert!(app.block_text(day, &b, 12, 1)[0].starts_with("Secret"));
+        assert_eq!(app.kind(day, &b), Some(2));
         app.only_mine = false;
         press(&mut app, KeyCode::Char('m'));
         assert!(app.only_mine);
