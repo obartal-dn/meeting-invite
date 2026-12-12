@@ -10,6 +10,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 use ratatui_textarea::{TextArea, WrapMode};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::Duration as Wait;
@@ -391,16 +392,16 @@ impl App {
     }
 
     fn key(&mut self, k: KeyEvent) -> Option<Outcome> {
+        if self.popup.is_some() {
+            if !self.sending { self.popup = None; return self.sent.take().map(Outcome::Sent); }
+            return None; // sending: discard keys
+        }
         if self.small {
             return match k.code {
                 KeyCode::Char('q') => Some(Outcome::Quit),
                 KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => Some(Outcome::Quit),
                 _ => None,
             };
-        }
-        if self.popup.is_some() {
-            if !self.sending { self.popup = None; return self.sent.take().map(Outcome::Sent); }
-            return None; // sending: discard keys
         }
         let (code, mods) = (k.code, k.modifiers);
         if self.pending.is_some() {
@@ -510,12 +511,14 @@ impl App {
             .into_iter().filter(|(_, d)| *d).map(|(k, _)| k).collect()
     }
 
-    /// The meeting at the grid cursor (one you organize wins over others).
+    /// The meeting at the grid cursor (one you organize wins over others). A meeting off the slot grid
+    /// (11:15-11:45) belongs to every slot it overlaps.
     fn meeting_at(&self) -> Option<&Meeting> { self.meeting_on(self.days[self.cur.0], self.cur.1) }
 
     fn meeting_on(&self, d: NaiveDate, minute: u32) -> Option<&Meeting> {
         let at = d.and_hms_opt(minute / 60, minute % 60, 0)?;
-        self.meetings.iter().filter(|m| m.start <= at && at < m.end).min_by_key(|m| !m.mine)
+        let to = at + Duration::minutes(SLOT as i64);
+        self.meetings.iter().filter(|m| m.start < to && m.end > at).min_by_key(|m| !m.mine)
     }
 
     /// `e` edits the meeting under the cursor (one occurrence of a series), `E` the whole series.
@@ -1006,9 +1009,10 @@ impl App {
             let m = WINDOW.0 + i as u32 * SLOT;
             let tier = self.tier(d, m, SLOT);
             let title = if tier > 0 { self.title_at(d, m).map(String::from) } else { None };
+            let mid = self.meeting_on(d, m).map(|x| x.id.clone());
             match out.last_mut() {
-                Some(b) if title.is_some() && b.title == title && b.tier == tier => b.len += 1,
-                _ => out.push(Run { first: i, len: 1, title, tier }),
+                Some(b) if title.is_some() && b.title == title && b.tier == tier && b.mid == mid => b.len += 1,
+                _ => out.push(Run { first: i, len: 1, title, tier, mid }),
             }
         }
         out
@@ -1037,7 +1041,7 @@ impl App {
         let mut rows = vec![(" ".repeat(w), Style::new()); SLOTS * n];
         for b in self.blocks(d) {
             let (lines, color) = self.block_text(d, &b, w, b.len * n);
-            for (i, t) in lines.into_iter().take(b.len * n).enumerate() { rows[b.first * n + i] = (format!("{t:<w$}"), Style::new().fg(color)); }
+            for (i, t) in lines.into_iter().take(b.len * n).enumerate() { rows[b.first * n + i] = (pad(&t, w), Style::new().fg(color)); }
         }
         for (r, (_, st)) in rows.iter_mut().enumerate() {
             let m = WINDOW.0 + (r / n) as u32 * SLOT;
@@ -1083,11 +1087,11 @@ impl App {
         if let Some(m) = self.meeting_at() {
             let who = if m.organizer.is_empty() { "unknown".to_string() } else { m.organizer.clone() };
             let tail = format!("  Organizer: {who}{}", if m.mine { " (you)  press e to edit" } else { "" });
-            let budget = width.saturating_sub(head.chars().count() + tail.chars().count());
+            let budget = width.saturating_sub(head.width() + tail.width());
             return Line::styled(format!("{head}{}{tail}", cut(&m.subject, budget)), if m.mine { Style::new().fg(Color::Cyan) } else { tint });
         }
         if t > 0 && let Some(title) = self.title_at(day, self.cur.1) {
-            return Line::styled(format!("{head}{}", cut(title, width.saturating_sub(head.chars().count()))), tint);
+            return Line::styled(format!("{head}{}", cut(title, width.saturating_sub(head.width()))), tint);
         }
         Line::styled(format!("{head}{}", ["everyone free", "someone tentative/unknown (no details)", "conflict (no details)"][t]), tint)
     }
@@ -1099,6 +1103,7 @@ struct Run {
     len: usize,
     title: Option<String>,
     tier: u8,
+    mid: Option<String>, // id of the meeting in these slots; a run never spans two
 }
 
 /// Rows per slot: whatever the terminal height leaves after the fixed rows, 1 to 4.
@@ -1119,23 +1124,38 @@ fn scroll_hint(top: usize, slots: usize) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" | "))
 }
 
-/// `s` cut to `w` chars, ending in an ellipsis when it was longer.
-fn cut(s: &str, w: usize) -> String {
-    if s.chars().count() <= w { return s.to_string(); }
-    s.chars().take(w.saturating_sub(1)).chain(std::iter::once('…')).take(w).collect()
+/// `s` padded with spaces to `w` display columns.
+fn pad(s: &str, w: usize) -> String {
+    format!("{s}{}", " ".repeat(w.saturating_sub(s.width())))
 }
 
-/// Word-wrap `s` into lines of at most `w` chars; more than `rows` lines are cut with an ellipsis on the last.
+/// Split `s` after the longest prefix of at most `w` display columns (at least one char), on a char boundary.
+fn split_width(s: &str, w: usize) -> (&str, &str) {
+    let mut used = 0;
+    for (i, c) in s.char_indices() {
+        used += c.width().unwrap_or(0);
+        if used > w && i > 0 { return s.split_at(i); }
+    }
+    (s, "")
+}
+
+/// `s` cut to `w` display columns, ending in an ellipsis when it was longer.
+fn cut(s: &str, w: usize) -> String {
+    if s.width() <= w { return s.to_string(); }
+    format!("{}…", split_width(s, w.saturating_sub(1)).0)
+}
+
+/// Word-wrap `s` into lines of at most `w` display columns; more than `rows` lines are cut with an ellipsis on the last.
 fn wrap_title(s: &str, w: usize, rows: usize) -> Vec<String> {
     let w = w.max(1);
     let (mut lines, mut cur) = (vec![], String::new());
     for word in s.split_whitespace() {
-        let mut word = word.to_string();
+        let mut word = word;
         loop {
-            let (cl, wl) = (cur.chars().count(), word.chars().count());
-            if cl == 0 && wl <= w { cur = word; break; }
-            if cl == 0 { lines.push(word.chars().take(w).collect()); word = word.chars().skip(w).collect(); continue; }
-            if cl + 1 + wl <= w { cur.push(' '); cur.push_str(&word); break; }
+            let (cl, wl) = (cur.width(), word.width());
+            if cl == 0 && wl <= w { cur = word.to_string(); break; }
+            if cl == 0 { let (h, r) = split_width(word, w); lines.push(h.to_string()); word = r; continue; }
+            if cl + 1 + wl <= w { cur.push(' '); cur.push_str(word); break; }
             lines.push(std::mem::take(&mut cur));
         }
     }
@@ -1143,7 +1163,7 @@ fn wrap_title(s: &str, w: usize, rows: usize) -> Vec<String> {
     if lines.len() > rows.max(1) {
         lines.truncate(rows.max(1));
         let last = lines.pop().unwrap_or_default();
-        lines.push(if last.chars().count() < w { last + "…" } else { last.chars().take(w - 1).collect::<String>() + "…" });
+        lines.push(if last.width() < w { last + "…" } else { format!("{}…", split_width(&last, w - 1).0) });
     }
     lines
 }
