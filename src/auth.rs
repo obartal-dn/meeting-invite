@@ -42,8 +42,14 @@ fn now() -> i64 {
 }
 
 fn dir() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache/meeting-invite")
+    let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+    let (new, old) = (home.join(".cache/meetings-manager"), home.join(".cache/meeting-invite"));
+    // ponytail: pre-rename installs keep using the old dir so nobody is logged out; drop once everyone has upgraded
+    if !new.exists() && old.exists() { old } else { new }
 }
+
+// MCP mode: a tool call must fail fast instead of waiting on a device-code login nobody can see.
+pub static NON_INTERACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[derive(Default)]
 struct Store {
@@ -80,6 +86,9 @@ fn post_form(url: &str, form: &[(&str, &str)]) -> Result<(u16, Value), String> {
 }
 
 fn device_login(scope: &str) -> Result<Value, String> {
+    if NON_INTERACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err("Not signed in to Microsoft 365. Ask the user to run `meetings-manager login` in a terminal, then retry.".into());
+    }
     let (st, d) = post_form(&format!("{}/devicecode", authority()), &[("client_id", &client_id()), ("scope", scope)])?;
     if st != 200 {
         return Err(format!("device code request failed: {}", d["error_description"].as_str().unwrap_or("unknown error")));

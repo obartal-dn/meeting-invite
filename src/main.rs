@@ -1,10 +1,11 @@
-// meeting-invite - Outlook/Microsoft 365 calendar CLI.
-//   meeting-invite               the TUI (pick people, see availability, send the invite)
-//   meeting-invite <command>     availability | schedule | resolve | free-slots | compose | login
-// Build: ./build.sh (installs ~/hq/bin/meeting-invite).
+// meetings-manager - Outlook/Microsoft 365 calendar CLI.
+//   meetings-manager               the TUI (pick people, see availability, send the invite)
+//   meetings-manager <command>     availability | schedule | resolve | free-slots | compose | login | mcp
+// Build: ./build.sh (installs ~/hq/bin/meetings-manager).
 mod auth;
 mod config;
 mod graph;
+mod mcp;
 mod slots;
 mod tui;
 
@@ -14,7 +15,7 @@ use graph::{Candidate, NewEvent, Recurrence, Repeat, Until, resolve_all, resolve
 use slots::*;
 
 #[derive(Parser)]
-#[command(name = "meeting-invite", about = "Outlook/Microsoft 365 calendar CLI")]
+#[command(name = "meetings-manager", about = "Outlook/Microsoft 365 calendar CLI")]
 struct Cli {
     #[command(subcommand)]
     cmd: Option<Cmd>,
@@ -140,6 +141,8 @@ enum Cmd {
         #[arg(long)]
         no_open: bool,
     },
+    /// Run an MCP server over stdio (tools: resolve_person, availability, free_slots, schedule_meeting, list_meetings)
+    Mcp,
     /// Acquire a token for an explicit scope set. Use it to find which scope trips admin consent: start with the never-gated pair, then add one.
     Login {
         /// comma-separated scopes
@@ -180,6 +183,7 @@ fn run(c: Cmd) -> Result<(), String> {
         }
         Cmd::FreeSlots { attendees, duration, from, days, window, top, json } => free_slots(&attendees, &duration, from, days, &window, top, json),
         Cmd::Compose { title, start_time, duration, attendees, location, body, no_open } => compose(&title, &start_time, &duration, attendees, location, body, no_open),
+        Cmd::Mcp => mcp::run(),
         Cmd::Login { scopes } => {
             let req: Vec<&str> = scopes.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
             let a = auth::acquire(&req, true)?;
@@ -192,12 +196,18 @@ fn run(c: Cmd) -> Result<(), String> {
     }
 }
 
-fn availability(start: &str, end: &str, name: Option<String>, email: Option<String>, json: bool) -> Result<(), String> {
-    let who = email.or(name).ok_or("Provide --name or --email.")?;
-    let email = resolve_email(&who)?;
+/// (email, start, end, getSchedule entry) for one contact (name or email) in a window.
+fn availability_entry(start: &str, end: &str, who: &str) -> Result<(String, String, String, serde_json::Value), String> {
+    let email = resolve_email(who)?;
     let (start, end) = (iso(parse_datetime(start)?), iso(parse_datetime(end)?));
     let r = graph::get_schedule(&[email.clone()], &start, &end)?;
-    let entry = r["value"].get(0).ok_or(format!("No schedule returned for {email}."))?;
+    let entry = r["value"].get(0).ok_or(format!("No schedule returned for {email}."))?.clone();
+    Ok((email, start, end, entry))
+}
+
+fn availability(start: &str, end: &str, name: Option<String>, email: Option<String>, json: bool) -> Result<(), String> {
+    let who = email.or(name).ok_or("Provide --name or --email.")?;
+    let (email, start, end, entry) = availability_entry(start, end, &who)?;
     if json {
         println!("{entry}");
         return Ok(());
@@ -219,35 +229,45 @@ fn availability(start: &str, end: &str, name: Option<String>, email: Option<Stri
     Ok(())
 }
 
-fn schedule(a: ScheduleArgs) -> Result<(), String> {
+/// Resolve the args and (unless dry_run) create the event; Graph sends invitations at once.
+fn create_from_args(a: &ScheduleArgs) -> Result<(NewEvent, serde_json::Value), String> {
     let start = parse_datetime(&a.start_time)?;
     let end = add_minutes(start, parse_duration(&a.duration)?);
-    let to = resolve_all(&a.attendees.unwrap_or_default())?;
+    let to = resolve_all(a.attendees.as_deref().unwrap_or_default())?;
     let body = match a.body_file.as_deref() {
         Some("-") => Some(std::io::read_to_string(std::io::stdin()).map_err(|e| e.to_string())?),
         Some(f) => Some(std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?),
-        None => a.body,
+        None => a.body.clone(),
     };
-    let recurrence = match a.repeat {
+    let recurrence = match &a.repeat {
         Some(r) => Some(Recurrence {
-            repeat: Repeat::parse(&r)?,
-            until: match (a.count, a.until) {
+            repeat: Repeat::parse(r)?,
+            until: match (a.count, &a.until) {
                 (Some(n), _) => Until::parse(&n.to_string())?,
-                (_, Some(u)) => Until::parse(&u).and_then(|u| if matches!(u, Until::On(_)) { Ok(u) } else { Err("--until expects YYYY-MM-DD".into()) })?,
+                (_, Some(u)) => Until::parse(u).and_then(|u| if matches!(u, Until::On(_)) { Ok(u) } else { Err("--until expects YYYY-MM-DD".into()) })?,
                 _ => Until::Never,
             },
         }),
         None => None,
     };
-    let ev = NewEvent { title: a.title, start, end, attendees: to, location: a.location, body, recurrence, teams: !a.no_teams, room: None, keep_people: false, teams_off: false };
+    let ev = NewEvent { title: a.title.clone(), start, end, attendees: to, location: a.location.clone(), body, recurrence, teams: !a.no_teams, room: None, keep_people: false, teams_off: false };
     let r = if a.dry_run { serde_json::Value::Null } else { graph::create_event(&ev)? };
+    Ok((ev, r))
+}
+
+fn schedule_json(ev: &NewEvent, r: &serde_json::Value, dry_run: bool) -> serde_json::Value {
+    serde_json::json!({
+        "created": !dry_run, "title": ev.title, "start": iso(ev.start), "end": iso(ev.end), "timezone": tz_name(),
+        "teams": ev.teams, "attendees": ev.attendees, "location": ev.location, "body": ev.body, "repeat": ev.recurrence.as_ref().map(|r| r.describe()),
+        "web_link": r["webLink"], "teams_url": r["onlineMeeting"]["joinUrl"], "id": r["id"],
+    })
+}
+
+fn schedule(a: ScheduleArgs) -> Result<(), String> {
+    let (ev, r) = create_from_args(&a)?;
     let repeat = ev.recurrence.as_ref().map(|r| r.describe());
     if a.json {
-        println!("{}", serde_json::json!({
-            "created": !a.dry_run, "title": ev.title, "start": iso(ev.start), "end": iso(ev.end), "timezone": tz_name(),
-            "teams": ev.teams, "attendees": ev.attendees, "location": ev.location, "body": ev.body, "repeat": repeat,
-            "web_link": r["webLink"], "teams_url": r["onlineMeeting"]["joinUrl"], "id": r["id"],
-        }));
+        println!("{}", schedule_json(&ev, &r, a.dry_run));
         return Ok(());
     }
     println!("{} event: {}", if a.dry_run { "Would create" } else { "Created" }, ev.title);
@@ -293,7 +313,34 @@ fn compose(title: &str, start: &str, duration: &str, attendees: Option<String>, 
     Ok(())
 }
 
-fn free_slots(attendees: &str, duration: &str, from: Option<String>, days: usize, window: &str, top: usize, json: bool) -> Result<(), String> {
+pub struct FreeSlots {
+    length: u32,
+    days: Vec<NaiveDate>,
+    me: String,
+    sched: Vec<String>,
+    all: Vec<Slot>,
+}
+
+impl FreeSlots {
+    fn label(&self, e: &str) -> String {
+        if e.eq_ignore_ascii_case(&self.me) { "you".to_string() } else { e.split('@').next().unwrap_or(e).to_string() }
+    }
+
+    /// JSON with ISO start/end times usable by `schedule`.
+    pub fn to_json(&self, top: usize) -> serde_json::Value {
+        let at = |s: &Slot, m: u32| format!("{}T{}:00", s.day, hhmm(m));
+        let slot = |s: &Slot| serde_json::json!({"day": s.day.to_string(), "start": at(s, s.start), "end": at(s, s.end), "tier": s.tier, "holds": s.holds, "note": describe(s)});
+        let ranked = rank_slots(self.all.clone());
+        serde_json::json!({
+            "timezone": tz_name(), "duration_minutes": self.length, "attendees": self.sched,
+            "top": ranked.iter().take(top).map(slot).collect::<Vec<_>>(),
+            "all": ranked.iter().map(slot).collect::<Vec<_>>(),
+        })
+    }
+}
+
+/// Mutually-free slots for you plus `attendees` (emails or names) over `days` workdays.
+pub fn find_free_slots(attendees: &str, duration: &str, from: Option<String>, days: usize, window: &str) -> Result<FreeSlots, String> {
     let length = parse_duration(duration)?;
     if length % SLOT != 0 {
         return Err(format!("Duration must be a multiple of {SLOT} minutes."));
@@ -311,29 +358,27 @@ fn free_slots(attendees: &str, duration: &str, from: Option<String>, days: usize
     let me = graph::my_email()?;
     let mut sched = vec![me.clone()];
     sched.extend(others.into_iter().filter(|o| !o.eq_ignore_ascii_case(&me)));
-    let label = |e: &str| if e.eq_ignore_ascii_case(&me) { "you".to_string() } else { e.split('@').next().unwrap_or(e).to_string() };
+    let mut out = FreeSlots { length, days, me, sched, all: vec![] };
 
     // One getSchedule call for the whole span (getSchedule knows nothing about working
     // hours, so each day is sliced to its window; parallel per-day calls get throttled).
     let slot_count = ((win.1 - win.0) / SLOT) as usize;
-    let mut all = vec![];
-    for (day, views) in graph::range_views(&sched, &days, win, None)? {
-        let views: Vec<_> = views.into_iter().map(|(id, v, _)| (label(&id), v)).collect();
+    for (day, views) in graph::range_views(&out.sched, &out.days, win, None)? {
+        let views: Vec<_> = views.into_iter().map(|(id, v, _)| (out.label(&id), v)).collect();
         let not_before = if day == today { now_min } else { 0 };
-        all.extend(find_slots(day, win.0, slot_count, &views, "you", (length / SLOT) as usize, not_before));
+        out.all.extend(find_slots(day, win.0, slot_count, &views, "you", (length / SLOT) as usize, not_before));
     }
+    Ok(out)
+}
 
+fn free_slots(attendees: &str, duration: &str, from: Option<String>, days: usize, window: &str, top: usize, json: bool) -> Result<(), String> {
+    let fs = find_free_slots(attendees, duration, from, days, window)?;
     if json {
-        let at = |s: &Slot, m: u32| format!("{}T{}:00", s.day, hhmm(m));
-        let slot = |s: &Slot| serde_json::json!({"day": s.day.to_string(), "start": at(s, s.start), "end": at(s, s.end), "tier": s.tier, "holds": s.holds, "note": describe(s)});
-        let ranked = rank_slots(all.clone());
-        println!("{}", serde_json::json!({
-            "timezone": tz_name(), "duration_minutes": length, "attendees": sched,
-            "top": ranked.iter().take(top).map(slot).collect::<Vec<_>>(),
-            "all": ranked.iter().map(slot).collect::<Vec<_>>(),
-        }));
+        println!("{}", fs.to_json(top));
         return Ok(());
     }
+    let (length, days, sched, all) = (fs.length, &fs.days, &fs.sched, &fs.all);
+    let label = |e: &str| fs.label(e);
     println!("{length}-min slots, {window} {}, {} - {}", tz_name(), day_label(days[0]), day_label(days[days.len() - 1]));
     println!("Attendees: {}", sched.iter().map(|s| format!("{} <{s}>", label(s))).collect::<Vec<_>>().join(", "));
     let ranked = rank_slots(all.clone());
@@ -348,7 +393,7 @@ fn free_slots(attendees: &str, duration: &str, from: Option<String>, days: usize
     for (title, tier) in [("EVERYONE FREE", 0), ("ONE OR MORE TENTATIVE", 1)] {
         println!("\n{title}");
         let mut any = false;
-        for day in &days {
+        for day in days {
             let ds: Vec<Slot> = all.iter().filter(|s| s.day == *day && s.tier == tier).cloned().collect();
             for (ws, we) in merge_windows(&ds) {
                 let mut holds: Vec<&str> = vec![];

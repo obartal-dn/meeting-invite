@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Release: ./release.sh X.Y.Z
 # Bumps Cargo.toml, commits, tags vX.Y.Z, pushes, then updates the brew formula
-# in vitalybe/homebrew-tap (url + sha256) so `brew upgrade meeting-invite` picks it up.
+# in vitalybe/homebrew-tap (url + sha256) so `brew upgrade meetings-manager` picks it up.
 set -euo pipefail
 cd "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -24,8 +24,8 @@ sha="$(shasum -a 256 "$tmp/src.tgz" | cut -d' ' -f1)"
 
 # the vitalybe-github host alias is the SSH key's identity
 git clone -q git@vitalybe-github:vitalybe/homebrew-tap.git "$tmp/tap"
-f="$tmp/tap/Formula/meeting-invite.rb"
+f="$tmp/tap/Formula/meetings-manager.rb"
 sed -i -E "s|^  url .*|  url \"$url\"|; s|^  sha256 .*|  sha256 \"$sha\"|" "$f"
-git -C "$tmp/tap" commit -qam "meeting-invite $v"
+git -C "$tmp/tap" commit -qam "meetings-manager $v"
 git -C "$tmp/tap" push -q origin HEAD
 echo "released v$v (sha256 $sha)"
