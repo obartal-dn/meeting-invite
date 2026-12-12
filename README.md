@@ -38,15 +38,26 @@ Run `meetings-manager` with no arguments.
 | `P` | room setup modal. Location tab: up/down selects, left/right switches between building and preferred floor (tried first, others still used). Rooms tab: up/down selects, Space excludes or includes a room. Tab switches tabs, Enter confirms, Esc cancels |
 | arrows | move the time slot |
 | `+` / `-` | longer / shorter meeting |
-| `e` | edit the meeting under the grid cursor (only meetings you organize). On a recurring meeting this edits that one occurrence |
-| `E` | edit the whole series of the meeting under the cursor |
+| `m` | only mine: other people's meetings show as dim "busy" blocks (they stay busy, so slots never look free). The grid title shows `ONLY MINE (m)`. Not remembered between sessions |
+| `e` | edit the meeting under the grid cursor (only meetings you organize; the shortcut bar shows `e` only then). On a recurring meeting this edits that one occurrence |
+| `E` | edit the whole series of the meeting under the cursor (shown only over a recurring meeting you organize) |
 | `n` | in edit mode, leave it and start a blank new meeting |
 | `S` | send the invite (in edit mode: update the meeting) |
 | `q` | quit |
 
+### Layout
+
+The grid shows 20 half-hour slots (09:00-18:30) for five days. Every slot has the same height, 1 to 4 rows, as many as the terminal allows: a meeting spanning k slots gets k times that many rows, its title wraps within the day column (ending in an ellipsis when it is too long), and spare rows show its time, organizer and people count. Free slots read "free". When the terminal is too short for one row per slot, the grid scrolls with the cursor always in view and the bottom border names the hidden hours (`^ 09:00-09:30 above | v 17:30-19:00 below`).
+
+The line under the grid describes the cursor: the full meeting title and its organizer (with `(you)` and `press e to edit` for your own meetings), `conflict (no details)` or `someone tentative/unknown (no details)` for busy slots whose subject is hidden, or `everyone free`.
+
+The shortcut bar below groups keys by topic (COMPOSE, ROOM, MEETING, NAVIGATE, SEND) in fixed columns. On narrower terminals whole topics move to an extra band of three lines. The MEETING column stays empty unless the cursor is on a meeting you organize.
+
+Size limits: at least 100 columns by 14 rows; below that only a "Terminal too small" notice is drawn and only `q` and Ctrl-C act. Terminals wider than 200 columns use a centered 200-column area; extra rows stay blank below the grid.
+
 ### Editing a meeting
 
-The Meeting panel says which mode you are in. Composing a new meeting it is titled "Meeting - new" and the bottom bar shows `NORMAL`. Move the grid cursor onto one of your meetings (the status line under the grid then says "your meeting, press e to edit") and press `e`: the meeting's people, subject, time, Teams, room, repeat (series only) and description are loaded, the panel turns yellow and reads "EDITING: <subject>", and the bar shows a yellow `EDIT` tag with `S update meeting`. If you moved the meeting, its original time stays visible ("was Mon 09 11:00-11:30").
+The Meeting panel says which mode you are in. Composing a new meeting it is titled "Meeting - new" and the bottom bar shows `NORMAL`. Move the grid cursor onto one of your meetings (the line under the grid then says `Organizer: <you> (you)  press e to edit`) and press `e`: the meeting's people, subject, time, Teams, room, repeat (series only) and description are loaded, the panel turns yellow and reads "EDITING: <subject>", and the bar shows a yellow `EDIT` tag, with `S save` updating the meeting and `n new` leaving edit mode. If you moved the meeting, its original time stays visible ("was Mon 09 11:00-11:30").
 
 - If the form holds input that loading would lose (new mode: people, subject, description or a repeat; edit mode: any change since loading), a confirm asks first: Enter overwrites, Esc keeps your input. `n` asks the same way before discarding changes.
 - The meeting's own time does not count as a conflict for you, its attendees or its own room.

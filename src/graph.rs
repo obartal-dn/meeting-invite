@@ -295,6 +295,7 @@ pub struct Meeting {
     pub series: bool, // the series master itself
     pub master: Option<String>, // series master id, for occurrences
     pub mine: bool, // you are the organizer
+    pub organizer: String, // organizer's display name (or address)
     pub body: String, // plain text
 }
 
@@ -339,6 +340,7 @@ fn parse_meeting(v: &Value) -> Option<Meeting> {
         custom_rule: rule.is_object() && recurrence.is_none(), recurrence,
         series: v["type"] == "seriesMaster", master: v["seriesMasterId"].as_str().map(String::from),
         mine: v["isOrganizer"].as_bool() == Some(true),
+        organizer: ["name", "address"].iter().filter_map(|k| v["organizer"]["emailAddress"][*k].as_str()).find(|s| !s.is_empty()).unwrap_or_default().to_string(),
         body: v["body"]["content"].as_str().unwrap_or_default().replace('\r', "").trim().to_string(),
     })
 }
@@ -621,7 +623,7 @@ mod tests {
             "end": {"dateTime": format!("2026-12-07T{:02}:{:02}:00.0000000", b / 60, b % 60), "timeZone": "Asia/Jerusalem"}});
         let sched = serde_json::json!({"scheduleId": "me@x", "availabilityView": "2220",
             "scheduleItems": [item("Sync", 660, 720, "busy"), item("Other", 690, 720, "tentative"), item("Lunch", 720, 750, "busy")]});
-        let own = Meeting { id: "E1".into(), subject: "Sync".into(), start: at(11, 0), end: at(12, 0), attendees: vec![], room: Some(("big@x".into(), "Big".into())), teams: false, recurrence: None, custom_rule: false, series: false, master: None, mine: true, body: String::new() }.own("me@x");
+        let own = Meeting { id: "E1".into(), subject: "Sync".into(), start: at(11, 0), end: at(12, 0), attendees: vec![], room: Some(("big@x".into(), "Big".into())), teams: false, recurrence: None, custom_rule: false, series: false, master: None, mine: true, organizer: String::new(), body: String::new() }.own("me@x");
         assert_eq!(own.emails, ["me@x", "big@x"]);
         let free = |v: Vec<char>| v.into_iter().collect::<String>();
         assert_eq!(free(view_of(&sched, at(11, 0), Some(&own))), "0120"); // own slot freed, the tentative item stays, the lunch is outside it

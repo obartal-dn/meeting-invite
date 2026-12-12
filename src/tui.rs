@@ -4,7 +4,7 @@ use crate::graph::{self, Candidate, Meeting, NewEvent, Recurrence, Repeat, Room,
 use crate::slots::*;
 use chrono::{Duration, NaiveDate, NaiveDateTime, Timelike};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use ratatui::layout::{Constraint, Layout};
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
@@ -17,6 +17,10 @@ use std::time::Duration as Wait;
 const DEFAULT_LENGTH: u32 = 30; // minutes
 const WINDOW: (u32, u32) = (9 * 60, 19 * 60); // local working hours shown
 const DAYS_SHOWN: usize = 5;
+const SLOTS: usize = ((WINDOW.1 - WINDOW.0) / SLOT) as usize; // 20 half-hour slots
+const MIN_COLS: u16 = 100;
+const MIN_ROWS: u16 = 14;
+const MAX_COLS: u16 = 200;
 
 type DayViews = Vec<(String, String, Vec<String>)>; // (label, availabilityView, title per slot) per schedule
 
@@ -108,6 +112,10 @@ struct App {
     meetings: Vec<Meeting>, // your meetings around the shown days
     edit: Option<Edit>, // Some = editing an existing meeting, None = composing a new one
     pending: Option<Pending>, // confirm modal: replace the input?
+    only_mine: bool, // dim other people's meetings (not persisted)
+    small: bool, // the terminal is below the minimum size
+    client: Rect, // the capped, centered area everything is drawn in
+    top: std::cell::Cell<usize>, // first visible slot when the grid scrolls
 }
 
 /// Editable text field (cursor, word jumps, kill/delete keys come from the crate).
@@ -148,7 +156,7 @@ impl App {
         let mut a = App {
             tx, mode: Mode::Normal, people: vec![], me: None, query: String::new(), pick: 0, chosen: vec![],
             length: DEFAULT_LENGTH, from, cur: (0, WINDOW.0), title: field(), desc: field(), repeat: None, teams: true, until: String::new(), note: String::new(),
-            days: vec![], avail: vec![], gen_: 0, loading: true, popup: None, sending: false, rooms: vec![], building: crate::config::building(), room_avail: vec![], sel: (0, 0), pinned: None, pick_sel: 0, focus_floor: false, room_tab: false, room_sel: 0, excluded: crate::config::excluded(), draft: vec![], floor: crate::config::floor(), room_on: false, sent: None, meetings: vec![], edit: None, pending: None,
+            days: vec![], avail: vec![], gen_: 0, loading: true, popup: None, sending: false, rooms: vec![], building: crate::config::building(), room_avail: vec![], sel: (0, 0), pinned: None, pick_sel: 0, focus_floor: false, room_tab: false, room_sel: 0, excluded: crate::config::excluded(), draft: vec![], floor: crate::config::floor(), room_on: false, sent: None, meetings: vec![], edit: None, pending: None, only_mine: false, small: false, client: Rect::default(), top: std::cell::Cell::new(0),
         };
         a.days = workdays(from, DAYS_SHOWN);
         let t = a.tx.clone();
@@ -383,6 +391,13 @@ impl App {
     }
 
     fn key(&mut self, k: KeyEvent) -> Option<Outcome> {
+        if self.small {
+            return match k.code {
+                KeyCode::Char('q') => Some(Outcome::Quit),
+                KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => Some(Outcome::Quit),
+                _ => None,
+            };
+        }
         if self.popup.is_some() {
             if !self.sending { self.popup = None; return self.sent.take().map(Outcome::Sent); }
             return None; // sending: discard keys
@@ -454,6 +469,7 @@ impl App {
             KeyCode::Char(c @ ('e' | 'E')) => self.key_edit(c == 'E'),
             KeyCode::Char('n') if self.edit.is_some() => if self.dirty().is_empty() { self.reset_new() } else { self.pending = Some(Pending::New) },
             KeyCode::Char('v') => self.teams = !self.teams,
+            KeyCode::Char('m') => self.only_mine = !self.only_mine,
             // first use opens the setup modal; after that p toggles with the remembered choice, P reopens the modal
             KeyCode::Char('p') if self.building.is_none() => self.open_setup(),
             KeyCode::Char('p') => {
@@ -495,8 +511,10 @@ impl App {
     }
 
     /// The meeting at the grid cursor (one you organize wins over others).
-    fn meeting_at(&self) -> Option<&Meeting> {
-        let at = self.days[self.cur.0].and_hms_opt(self.cur.1 / 60, self.cur.1 % 60, 0)?;
+    fn meeting_at(&self) -> Option<&Meeting> { self.meeting_on(self.days[self.cur.0], self.cur.1) }
+
+    fn meeting_on(&self, d: NaiveDate, minute: u32) -> Option<&Meeting> {
+        let at = d.and_hms_opt(minute / 60, minute % 60, 0)?;
         self.meetings.iter().filter(|m| m.start <= at && at < m.end).min_by_key(|m| !m.mine)
     }
 
@@ -696,12 +714,21 @@ impl App {
     }
 
     fn draw(&mut self, f: &mut Frame) {
-        let [body, bar] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(f.area());
+        let area = f.area();
+        self.small = area.width < MIN_COLS || area.height < MIN_ROWS;
+        if self.small { draw_too_small(f, area); return; }
+        let w = area.width.min(MAX_COLS);
+        self.client = Rect { x: area.x + (area.width - w) / 2, width: w, ..area };
+        let bar_lines = 3 * bar_bands(w as usize).len() as u16;
+        let [body, bar] = Layout::vertical([Constraint::Min(0), Constraint::Length(bar_lines)]).areas(self.client);
         let [left, right] = Layout::horizontal([Constraint::Percentage(35), Constraint::Percentage(65)]).areas(body);
         self.draw_meeting(f, left);
-        f.render_widget(Paragraph::new(self.grid_lines(right.width.saturating_sub(2) as usize)).block(panel("Scheduling assistant", self.mode == Mode::Normal)), right);
-        let line = if self.note.is_empty() { shortcut_bar(self.mode, self.edit.is_some()) } else { Line::styled(format!(" {}", self.note), Style::new().fg(Color::Yellow)) };
-        f.render_widget(Paragraph::new(line), bar);
+        self.draw_grid(f, right, bar_lines);
+        if self.note.is_empty() {
+            f.render_widget(Paragraph::new(shortcut_bar(w as usize, &self.bar())), bar);
+        } else {
+            f.render_widget(Paragraph::new(Line::styled(format!(" {}", self.note), Style::new().fg(Color::Yellow))), bar);
+        }
         if self.mode == Mode::Room { self.draw_room_modal(f); }
         if self.mode == Mode::Pick { self.draw_pick_modal(f); }
         if let Some(p) = &self.pending { self.draw_confirm(f, p); }
@@ -709,7 +736,7 @@ impl App {
             const SPIN: [&str; 4] = ["|", "/", "-", "\\"];
             let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
             let text = if self.sending { format!("{} {text}", SPIN[(ms / 100 % 4) as usize]) } else { text.clone() };
-            let [_, mid, _] = Layout::vertical([Constraint::Fill(1), Constraint::Length(text.lines().count() as u16 + 2), Constraint::Fill(1)]).areas(f.area());
+            let [_, mid, _] = Layout::vertical([Constraint::Fill(1), Constraint::Length(text.lines().count() as u16 + 2), Constraint::Fill(1)]).areas(self.client);
             let [_, area, _] = Layout::horizontal([Constraint::Fill(1), Constraint::Percentage(60), Constraint::Fill(1)]).areas(mid);
             f.render_widget(Clear, area);
             f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(panel(match (self.sending, self.edit.is_some()) { (true, _) => "Sending", (_, true) => "Update", _ => "Send" }, true)), area);
@@ -718,7 +745,7 @@ impl App {
 
     /// Yellow confirm over the dimmed screen: replace the unsent input with the other meeting (or a blank one)?
     fn draw_confirm(&self, f: &mut Frame, p: &Pending) {
-        let full = f.area();
+        let full = self.client;
         f.buffer_mut().set_style(full, Style::new().add_modifier(Modifier::DIM));
         let fields = self.dirty().join(", ");
         let (title, lines, ok, keep) = match (p, &self.edit) {
@@ -741,7 +768,7 @@ impl App {
     /// Choose a specific room for the selected slot: Automatic first, free rooms, then busy ones.
     fn draw_pick_modal(&self, f: &mut Frame) {
         const VISIBLE: usize = 8;
-        let full = f.area();
+        let full = self.client;
         f.buffer_mut().set_style(full, Style::new().add_modifier(Modifier::DIM));
         let c = self.candidates();
         let [_, mid, _] = Layout::vertical([Constraint::Fill(1), Constraint::Length(VISIBLE as u16 + 8), Constraint::Fill(1)]).areas(full);
@@ -786,7 +813,7 @@ impl App {
     /// Room setup over the dimmed screen: Location tab (building / preferred floor listboxes) and Rooms tab (exclusions).
     fn draw_room_modal(&self, f: &mut Frame) {
         const VISIBLE: usize = 10;
-        let full = f.area();
+        let full = self.client;
         f.buffer_mut().set_style(full, Style::new().add_modifier(Modifier::DIM));
         let b = self.buildings();
         let opts = self.floor_opts(b.get(self.sel.0));
@@ -937,7 +964,92 @@ impl App {
         (top, l)
     }
 
-    fn grid_lines(&self, width: usize) -> Vec<Line<'static>> {
+    fn bar(&self) -> Bar {
+        Bar { mode: self.mode, edit: self.edit.is_some(), only_mine: self.only_mine, teams: self.teams,
+            series: self.meeting_at().filter(|m| m.mine).map(|m| m.series || m.master.is_some()) }
+    }
+
+    /// The scheduling grid panel: day columns, a detail line at the bottom, a scroll hint when slots are hidden.
+    fn draw_grid(&self, f: &mut Frame, area: Rect, bar_lines: u16) {
+        let n = row_height(self.client.height, bar_lines);
+        let slots = visible_slots(self.client.height, bar_lines);
+        let top = self.scroll(slots);
+        let mut block = panel("Scheduling assistant", self.mode == Mode::Normal);
+        if self.only_mine {
+            block = block.title(Span::styled(" ONLY MINE (m) ", Style::new().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD)));
+        }
+        if let Some(h) = scroll_hint(top, slots) { block = block.title_bottom(Line::styled(format!(" {h} "), Style::new().fg(Color::Gray))); }
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        let [grid, detail] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
+        f.render_widget(Paragraph::new(self.grid_lines(inner.width as usize, n, top, slots)), grid);
+        f.render_widget(Paragraph::new(self.detail_line(inner.width as usize)), detail);
+    }
+
+    /// First visible slot when only `slots` of them fit: moves just enough to keep the cursor in view.
+    fn scroll(&self, slots: usize) -> usize {
+        if slots >= SLOTS { self.top.set(0); return 0; }
+        let cs = ((self.cur.1 - WINDOW.0) / SLOT) as usize;
+        let ce = cs + (self.length / SLOT) as usize;
+        let mut top = self.top.get().min(SLOTS - slots);
+        if cs < top { top = cs } else if ce > top + slots { top = (ce - slots).min(cs) }
+        self.top.set(top);
+        top
+    }
+
+    fn is_mine(&self, d: NaiveDate, minute: u32) -> bool { self.meeting_on(d, minute).is_some_and(|m| m.mine) }
+
+    /// A day as blocks: a run of slots holding the same titled event is one block, every other slot its own.
+    fn blocks(&self, d: NaiveDate) -> Vec<Run> {
+        let mut out: Vec<Run> = vec![];
+        for i in 0..SLOTS {
+            let m = WINDOW.0 + i as u32 * SLOT;
+            let tier = self.tier(d, m, SLOT);
+            let title = if tier > 0 { self.title_at(d, m).map(String::from) } else { None };
+            match out.last_mut() {
+                Some(b) if title.is_some() && b.title == title && b.tier == tier => b.len += 1,
+                _ => out.push(Run { first: i, len: 1, title, tier }),
+            }
+        }
+        out
+    }
+
+    /// Text of one block over `rows` rows: the title wrapped, then time, organizer and people count while rows remain.
+    fn block_text(&self, d: NaiveDate, b: &Run, w: usize, rows: usize) -> (Vec<String>, Color) {
+        let color = [Color::Green, Color::Yellow, Color::Red][b.tier.min(2) as usize];
+        let start = WINDOW.0 + b.first as u32 * SLOT;
+        if b.tier == 0 { return (vec!["free".into()], color); }
+        if self.only_mine && !self.is_mine(d, start) { return (vec!["busy".into()], Color::DarkGray); }
+        let Some(title) = &b.title else { return (vec![if b.tier == 1 { "tentative" } else { "busy" }.into()], color) };
+        let mut l = wrap_title(title, w, rows);
+        let mut extra = vec![format!("{}-{}", hhmm(start), hhmm(start + b.len as u32 * SLOT))];
+        if let Some(m) = self.meeting_on(d, start) {
+            if !m.organizer.is_empty() { extra.push(m.organizer.clone()); }
+            extra.push(format!("{} people", m.attendees.len() + 1));
+        }
+        let room = rows.saturating_sub(l.len());
+        l.extend(extra.into_iter().take(room));
+        (l, color)
+    }
+
+    /// Every row of a day column (SLOTS * n of them): padded text and style, cursor slots highlighted.
+    fn column(&self, c: usize, d: NaiveDate, w: usize, n: usize) -> Vec<(String, Style)> {
+        let mut rows = vec![(" ".repeat(w), Style::new()); SLOTS * n];
+        for b in self.blocks(d) {
+            let (lines, color) = self.block_text(d, &b, w, b.len * n);
+            for (i, t) in lines.into_iter().take(b.len * n).enumerate() { rows[b.first * n + i] = (format!("{t:<w$}"), Style::new().fg(color)); }
+        }
+        for (r, (_, st)) in rows.iter_mut().enumerate() {
+            let m = WINDOW.0 + (r / n) as u32 * SLOT;
+            if c == self.cur.0 && m >= self.cur.1 && m < self.cur.1 + self.length {
+                *st = st.bg(Color::Blue).fg(Color::White).add_modifier(Modifier::BOLD);
+            }
+        }
+        rows
+    }
+
+    /// Day headers, then `slots` slots from `top`, each `n` rows tall.
+    fn grid_lines(&self, width: usize, n: usize, top: usize, slots: usize) -> Vec<Line<'static>> {
         let w = col_width(width);
         let today = local_now().0;
         let mut l = vec![Line::from(
@@ -945,36 +1057,104 @@ impl App {
                 .chain(self.days.iter().map(|&d| day_header(d, today, w)).flat_map(|h| [h, Span::raw(" ")]))
                 .collect::<Vec<_>>(),
         )];
-        for m in (WINDOW.0..WINDOW.1).step_by(SLOT as usize) {
-            let mut spans = vec![Span::styled(format!("{}  ", hhmm(m)), Style::new().fg(Color::DarkGray))];
-            for (c, &d) in self.days.iter().enumerate() {
-                let tier = self.tier(d, m, SLOT);
-                let (txt, color) = match (tier, self.title_at(d, m)) {
-                    (0, _) => ("free".to_string(), Color::Green),
-                    (t, Some(title)) => (title.chars().take(w).collect(), if t == 1 { Color::Yellow } else { Color::Red }),
-                    (1, None) => ("tentative".into(), Color::Yellow),
-                    _ => ("busy".into(), Color::Red),
-                };
-                let txt = format!("{txt:<w$}");
-                let mut st = Style::new().fg(color);
-                if c == self.cur.0 && m >= self.cur.1 && m < self.cur.1 + self.length {
-                    st = st.bg(Color::Blue).fg(Color::White).add_modifier(Modifier::BOLD);
+        let cols: Vec<Vec<(String, Style)>> = self.days.iter().enumerate().map(|(c, &d)| self.column(c, d, w, n)).collect();
+        for s in top..(top + slots).min(SLOTS) {
+            for r in 0..n {
+                let gutter = if r == 0 { format!("{}  ", hhmm(WINDOW.0 + s as u32 * SLOT)) } else { " ".repeat(7) };
+                let mut spans = vec![Span::styled(gutter, Style::new().fg(Color::DarkGray))];
+                for col in &cols {
+                    let (t, st) = col[s * n + r].clone();
+                    spans.push(Span::styled(t, st));
+                    spans.push(Span::raw(" "));
                 }
-                spans.push(Span::styled(txt, st));
-                spans.push(Span::raw(" "));
+                l.push(Line::from(spans));
             }
-            l.push(Line::from(spans));
         }
-        l.push(Line::raw(""));
-        let day = self.days[self.cur.0];
-        let t = self.tier(day, self.cur.1, self.length) as usize;
-        let status = if self.loading { "loading availability..." } else { ["everyone free", "someone tentative/unknown", "conflict"][t] };
-        l.push(match self.meeting_at().filter(|m| m.mine) {
-            Some(m) => Line::styled(format!("Selected {} {}: {} (your meeting)  press e to edit", day.format("%a %d"), hhmm(self.cur.1), m.subject), Style::new().fg(Color::Cyan)),
-            None => Line::styled(format!("Selected {} {}: {status}", day.format("%a %d"), hhmm(self.cur.1)), Style::new().fg([Color::Green, Color::Yellow, Color::Red][t])),
-        });
         l
     }
+
+    /// The line under the grid: what is at the cursor, in `width` chars.
+    fn detail_line(&self, width: usize) -> Line<'static> {
+        let day = self.days[self.cur.0];
+        let head = format!("Selected {} {}: ", day.format("%a %d"), hhmm(self.cur.1));
+        let t = self.tier(day, self.cur.1, self.length) as usize;
+        let tint = Style::new().fg([Color::Green, Color::Yellow, Color::Red][t]);
+        if self.loading { return Line::styled(format!("{head}loading availability..."), tint); }
+        if let Some(m) = self.meeting_at() {
+            let who = if m.organizer.is_empty() { "unknown".to_string() } else { m.organizer.clone() };
+            let tail = format!("  Organizer: {who}{}", if m.mine { " (you)  press e to edit" } else { "" });
+            let budget = width.saturating_sub(head.chars().count() + tail.chars().count());
+            return Line::styled(format!("{head}{}{tail}", cut(&m.subject, budget)), if m.mine { Style::new().fg(Color::Cyan) } else { tint });
+        }
+        if t > 0 && let Some(title) = self.title_at(day, self.cur.1) {
+            return Line::styled(format!("{head}{}", cut(title, width.saturating_sub(head.chars().count()))), tint);
+        }
+        Line::styled(format!("{head}{}", ["everyone free", "someone tentative/unknown (no details)", "conflict (no details)"][t]), tint)
+    }
+}
+
+/// A run of slots in one day column.
+struct Run {
+    first: usize,
+    len: usize,
+    title: Option<String>,
+    tier: u8,
+}
+
+/// Rows per slot: whatever the terminal height leaves after the fixed rows, 1 to 4.
+fn row_height(h: u16, bar_lines: u16) -> usize {
+    ((h as usize).saturating_sub(4 + bar_lines as usize) / SLOTS).clamp(1, 4)
+}
+
+/// Slots shown: all of them, or as many as fit at one row each.
+fn visible_slots(h: u16, bar_lines: u16) -> usize {
+    SLOTS.min((h as usize).saturating_sub(4 + bar_lines as usize).max(1))
+}
+
+/// "^ 09:00-09:30 above | v 17:30-19:00 below" for the hidden slots, None when all show.
+fn scroll_hint(top: usize, slots: usize) -> Option<String> {
+    let at = |i: usize| hhmm(WINDOW.0 + i as u32 * SLOT);
+    let parts: Vec<String> = [(top > 0).then(|| format!("^ {}-{} above", at(0), at(top))), (top + slots < SLOTS).then(|| format!("v {}-{} below", at(top + slots), at(SLOTS)))]
+        .into_iter().flatten().collect();
+    (!parts.is_empty()).then(|| parts.join(" | "))
+}
+
+/// `s` cut to `w` chars, ending in an ellipsis when it was longer.
+fn cut(s: &str, w: usize) -> String {
+    if s.chars().count() <= w { return s.to_string(); }
+    s.chars().take(w.saturating_sub(1)).chain(std::iter::once('…')).take(w).collect()
+}
+
+/// Word-wrap `s` into lines of at most `w` chars; more than `rows` lines are cut with an ellipsis on the last.
+fn wrap_title(s: &str, w: usize, rows: usize) -> Vec<String> {
+    let w = w.max(1);
+    let (mut lines, mut cur) = (vec![], String::new());
+    for word in s.split_whitespace() {
+        let mut word = word.to_string();
+        loop {
+            let (cl, wl) = (cur.chars().count(), word.chars().count());
+            if cl == 0 && wl <= w { cur = word; break; }
+            if cl == 0 { lines.push(word.chars().take(w).collect()); word = word.chars().skip(w).collect(); continue; }
+            if cl + 1 + wl <= w { cur.push(' '); cur.push_str(&word); break; }
+            lines.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() { lines.push(cur); }
+    if lines.len() > rows.max(1) {
+        lines.truncate(rows.max(1));
+        let last = lines.pop().unwrap_or_default();
+        lines.push(if last.chars().count() < w { last + "…" } else { last.chars().take(w - 1).collect::<String>() + "…" });
+    }
+    lines
+}
+
+fn draw_too_small(f: &mut Frame, area: Rect) {
+    let lines = vec![
+        Line::styled(format!("Terminal too small: need at least {MIN_COLS} x {MIN_ROWS}, now {}x{}", area.width, area.height), Style::new().fg(Color::Yellow)),
+        Line::styled("Enlarge the window (q to quit)", Style::new().fg(Color::DarkGray)),
+    ];
+    let y = area.height.saturating_sub(lines.len() as u16) / 2;
+    f.render_widget(Paragraph::new(lines).alignment(Alignment::Center).wrap(Wrap { trim: true }), Rect { y: area.y + y, height: area.height - y, ..area });
 }
 
 enum Outcome {
@@ -984,7 +1164,7 @@ enum Outcome {
 
 fn keys(m: Mode) -> &'static [(&'static str, &'static str)] {
     match m {
-        Mode::Normal => &[("t", "to"), ("s", "subject"), ("d", "description"), ("r", "repeat"), ("v", "video meeting on/off"), ("p", "room on/off"), ("P", "room building/floor"), ("R", "other rooms"), ("e", "edit meeting under cursor"), ("E", "edit whole series"), ("x", "drop last person"), ("Arrows", "move in schedule, past the edge = next/prev day"), ("+/-", "length"), ("S", "send"), ("q", "quit")],
+        Mode::Normal => &[("t", "to"), ("s", "subject"), ("d", "description"), ("r", "repeat"), ("v", "video meeting on/off"), ("p", "room on/off"), ("P", "room building/floor"), ("R", "other rooms"), ("e", "edit meeting under cursor"), ("E", "edit whole series"), ("x", "drop last person"), ("m", "only mine"), ("Arrows", "move in schedule, past the edge = next/prev day"), ("+/-", "length"), ("S", "send"), ("q", "quit")],
         Mode::People => &[("type", "search"), ("Up/Down", "pick"), ("Enter", "select and done"), ("Tab", "select and add another"), ("Bksp", "remove last"), ("Esc", "done")],
         Mode::Subject => &[("type", "subject"), ("Opt+Left/Right", "word"), ("Opt+Bksp/Ctrl-W", "del word"), ("Ctrl-U/K", "kill line"), ("Tab", "use suggestion"), ("Enter/Esc", "done")],
         Mode::Desc => &[("type", "description"), ("Opt+Left/Right", "word"), ("Opt+Bksp/Ctrl-W", "del word"), ("Ctrl-U/K", "kill line"), ("Enter", "newline"), ("Esc", "done")],
@@ -1147,13 +1327,13 @@ mod tests {
     fn sync(app: &App, mine: bool) -> Meeting {
         let start = app.days[0].and_hms_opt(11, 0, 0).unwrap();
         Meeting { id: "E1".into(), subject: "Sync".into(), start, end: start + Duration::minutes(30), attendees: vec![Candidate { name: "Dana".into(), email: "dana@x".into(), title: String::new() }],
-            room: None, teams: true, recurrence: None, custom_rule: false, series: false, master: None, mine, body: "agenda".into() }
+            room: None, teams: true, recurrence: None, custom_rule: false, series: false, master: None, mine, organizer: "Vitaly".into(), body: "agenda".into() }
     }
 
     fn press(app: &mut App, c: KeyCode) { app.key(KeyEvent::new(c, KeyModifiers::NONE)); }
 
     fn screen(app: &mut App) -> String {
-        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(260, 40)).unwrap();
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(200, 40)).unwrap();
         term.draw(|f| app.draw(f)).unwrap();
         term.backend().buffer().content().iter().map(|c| c.symbol()).collect()
     }
@@ -1163,12 +1343,12 @@ mod tests {
         let mut app = fresh();
         app.meetings = vec![sync(&app, true)];
         let s = screen(&mut app);
-        assert!(s.contains("Meeting - new") && s.contains(" NORMAL ") && s.contains("Sync (your meeting)  press e to edit") && !s.contains("EDITING"));
+        assert!(s.contains("Meeting - new") && s.contains(" NORMAL ") && s.contains("Sync  Organizer: Vitaly (you)  press e to edit") && !s.contains("EDITING"));
         press(&mut app, KeyCode::Char('e'));
         assert!(app.edit.is_some() && app.dirty().is_empty());
         assert_eq!((text(&app.title), text(&app.desc), app.chosen.len(), app.cur.1, app.length, app.teams, app.room_on), ("Sync".to_string(), "agenda".to_string(), 1, 660, 30, true, false));
         let s = screen(&mut app);
-        assert!(s.contains("EDITING: Sync") && s.contains(" EDIT ") && s.contains("S  update meeting") && !s.contains(" NORMAL ") && !s.contains("was "));
+        assert!(s.contains("EDITING: Sync") && s.contains(" EDIT ") && s.contains("S  save") && s.contains("n  new") && !s.contains(" NORMAL ") && !s.contains("was "));
         press(&mut app, KeyCode::Down); // moved: the original time shows dimmed
         assert_eq!(app.dirty(), ["When"]);
         let s = screen(&mut app);
@@ -1179,7 +1359,8 @@ mod tests {
     fn only_your_own_meetings_are_editable() {
         let mut app = fresh();
         app.meetings = vec![sync(&app, false)];
-        assert!(!screen(&mut app).contains("press e to edit"));
+        let s = screen(&mut app);
+        assert!(!s.contains("press e to edit") && s.contains("Organizer: Vitaly") && !s.contains("edit series"));
         press(&mut app, KeyCode::Char('e'));
         assert!(app.edit.is_none() && app.note.contains("not the organizer"));
         app.cur.1 = 15 * 60; // nothing there
@@ -1253,6 +1434,181 @@ mod tests {
         assert!(app.note.contains("still loading") && !app.sending && app.popup.is_none());
     }
 
+    fn render(app: &mut App, w: u16, h: u16) -> String {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        term.backend().buffer().content().iter().map(|c| c.symbol()).collect()
+    }
+
+    fn line_text(l: &Line) -> String { l.spans.iter().map(|s| s.content.as_ref()).collect() }
+
+    #[test]
+    fn row_height_and_scroll_thresholds() {
+        // overhead 7 = 4 + a 3-line bar
+        assert_eq!([53, 70, 40, 87, 200, 27].map(|h| row_height(h, 3)), [2, 3, 1, 4, 4, 1]);
+        assert_eq!((visible_slots(27, 3), visible_slots(26, 3), visible_slots(53, 3), visible_slots(14, 6)), (20, 19, 20, 4));
+    }
+
+    #[test]
+    fn bar_wraps_whole_units() {
+        use Unit::*;
+        assert_eq!(bar_bands(158), vec![vec![Compose, Room, Meeting, NavSend]]);
+        assert_eq!(bar_bands(110), vec![vec![Compose, Room, Meeting], vec![NavSend]]);
+        assert_eq!(bar_bands(80), vec![vec![Compose, Room], vec![Meeting, NavSend]]);
+    }
+
+    fn bar(series: Option<bool>) -> Bar { Bar { mode: Mode::Normal, edit: false, only_mine: false, teams: true, series } }
+
+    #[test]
+    fn meeting_column_is_blank_unless_on_your_meeting() {
+        let all: Vec<String> = shortcut_bar(158, &bar(None)).iter().map(line_text).collect();
+        assert_eq!(all.len(), 3);
+        assert!(all[0].starts_with(" NORMAL   COMPOSE") && !all[1].contains("edit") && !all[2].contains("edit"));
+        let one: Vec<String> = shortcut_bar(158, &bar(Some(false))).iter().map(line_text).collect();
+        assert!(one[1].contains(" e  edit") && !one[2].contains("edit series"));
+        let series: Vec<String> = shortcut_bar(158, &bar(Some(true))).iter().map(line_text).collect();
+        assert!(series[2].contains(" E  edit series"));
+        // columns do not move: every line has the same width and the chips after the meeting column keep their place
+        for l in all.iter().chain(&one).chain(&series) { assert_eq!(l.chars().count(), 10 + 38 + 28 + 17 + 37, "{l:?}"); }
+        assert_eq!(all[1].find(" Arrows ").unwrap(), series[1].find(" Arrows ").unwrap());
+        assert_eq!(shortcut_bar(110, &bar(None)).len(), 6);
+    }
+
+    #[test]
+    fn only_mine_chip_and_compose_keys() {
+        let mut b = bar(None);
+        let t: String = shortcut_bar(158, &b).iter().map(line_text).collect();
+        assert!(t.contains("only mine") && !t.contains("only mine ON") && t.contains("video on"));
+        b.only_mine = true;
+        let t: String = shortcut_bar(158, &b).iter().map(line_text).collect();
+        assert!(t.contains("only mine ON"));
+    }
+
+    #[test]
+    fn titles_wrap_and_end_in_an_ellipsis() {
+        assert_eq!(wrap_title("Weekly planning sync", 10, 3), ["Weekly", "planning", "sync"]);
+        assert_eq!(wrap_title("Weekly planning sync", 10, 2), ["Weekly", "planning…"]);
+        assert_eq!(wrap_title("Weekly planning sync", 10, 1), ["Weekly…"]);
+        assert_eq!(wrap_title("Supercalifragilistic", 10, 3), ["Supercalif", "ragilistic"]);
+        assert_eq!(cut("abcdef", 4), "abc…");
+        assert_eq!(cut("abc", 4), "abc");
+    }
+
+    /// 11:00-12:30 is busy under `title` (three slots).
+    fn busy_app(title: &str) -> App {
+        let mut app = fresh();
+        let day = app.days[0];
+        let (mut view, mut titles) = ("0".repeat(SLOTS), vec![String::new(); SLOTS]);
+        for i in 4..7 { view.replace_range(i..i + 1, "2"); titles[i] = title.into(); }
+        app.avail = vec![(day, vec![("you".into(), view, titles)])];
+        app
+    }
+
+    #[test]
+    fn meeting_block_spans_rows_and_shows_details() {
+        let mut app = busy_app("Quarterly roadmap review with everyone");
+        let mut m = sync(&app, true);
+        m.end = m.start + Duration::minutes(90);
+        m.attendees = vec![m.attendees[0].clone(), m.attendees[0].clone()];
+        app.meetings = vec![m];
+        let day = app.days[0];
+        let b = app.blocks(day).into_iter().find(|b| b.len == 3).unwrap();
+        assert_eq!(b.first, 4);
+        let (lines, _) = app.block_text(day, &b, 14, 6); // N = 2: 3 slots x 2 rows
+        assert_eq!(lines, ["Quarterly", "roadmap review", "with everyone", "11:00-12:30", "Vitaly", "3 people"]);
+        let (lines, _) = app.block_text(day, &b, 14, 2);
+        assert_eq!(lines, ["Quarterly", "roadmap revie…"]);
+        // the grid draws the block over its rows
+        let s = render(&mut app, 158, 53);
+        assert!(s.contains("Quarterly") && s.contains("3 people") && !s.contains("above"));
+    }
+
+    #[test]
+    fn scroll_keeps_the_cursor_in_view() {
+        let mut app = fresh();
+        let slots = 8;
+        assert_eq!(app.scroll(slots), 0);
+        let all: Vec<u32> = (WINDOW.0..WINDOW.1).step_by(SLOT as usize).collect();
+        let mut last = 0;
+        for &m in all.iter().chain(all.iter().rev()) {
+            app.cur.1 = m;
+            let top = app.scroll(slots);
+            let cs = ((m - WINDOW.0) / SLOT) as usize;
+            assert!(cs >= top && cs < top + slots, "cursor {cs} outside {top}..{}", top + slots);
+            last = top;
+        }
+        assert_eq!(last, 0);
+        assert_eq!(scroll_hint(0, 8).as_deref(), Some("v 13:00-19:00 below"));
+        assert_eq!(scroll_hint(5, 8).as_deref(), Some("^ 09:00-11:30 above | v 15:30-19:00 below"));
+        assert_eq!(scroll_hint(0, SLOTS), None);
+        let s = render(&mut app, 158, 22);
+        assert!(s.contains("below") && !s.contains("above"));
+    }
+
+    #[test]
+    fn only_mine_dims_other_peoples_meetings() {
+        let mut app = busy_app("Secret project");
+        let day = app.days[0];
+        let b = app.blocks(day).into_iter().find(|b| b.len == 3).unwrap();
+        assert!(app.block_text(day, &b, 12, 1).0[0].starts_with("Secret"));
+        app.only_mine = true;
+        assert_eq!(app.block_text(day, &b, 12, 1), (vec!["busy".to_string()], Color::DarkGray));
+        app.meetings = vec![sync(&app, true)]; // 11:00 is mine: shown as usual
+        assert!(app.block_text(day, &b, 12, 1).0[0].starts_with("Secret"));
+        app.only_mine = false;
+        press(&mut app, KeyCode::Char('m'));
+        assert!(app.only_mine);
+        let s = render(&mut app, 158, 40);
+        assert!(s.contains("ONLY MINE (m)") && s.contains("only mine ON"));
+        press(&mut app, KeyCode::Char('m'));
+        assert!(!app.only_mine);
+    }
+
+    #[test]
+    fn detail_line_for_hidden_subjects() {
+        let mut app = fresh();
+        app.avail = vec![(app.days[0], vec![("a".into(), "2".repeat(SLOTS), vec![String::new(); SLOTS])])];
+        assert!(line_text(&app.detail_line(120)).ends_with("11:00: conflict (no details)"));
+        app.avail = vec![(app.days[0], vec![("a".into(), "1".repeat(SLOTS), vec![String::new(); SLOTS])])];
+        assert!(line_text(&app.detail_line(120)).ends_with("someone tentative/unknown (no details)"));
+        let mut app = fresh();
+        let mut m = sync(&app, true);
+        m.subject = "A very long meeting title that cannot possibly fit".into();
+        app.meetings = vec![m];
+        let l = line_text(&app.detail_line(70));
+        assert!(l.chars().count() <= 70 && l.contains('…') && l.ends_with("Organizer: Vitaly (you)  press e to edit"));
+    }
+
+    #[test]
+    fn too_small_notice_and_keys() {
+        let mut app = fresh();
+        let s = render(&mut app, 99, 30);
+        assert!(app.small && s.contains("Terminal too small: need at least 100 x 14, now 99x30") && !s.contains("NORMAL"));
+        assert!(render(&mut app, 120, 13).contains("now 120x13"));
+        press(&mut app, KeyCode::Char('t'));
+        assert!(app.mode == Mode::Normal);
+        assert!(app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)).is_some());
+        assert!(app.key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE)).is_some());
+        render(&mut app, 100, 14);
+        assert!(!app.small);
+    }
+
+    #[test]
+    fn wide_terminals_are_capped_and_centered() {
+        let mut app = fresh();
+        render(&mut app, 260, 40);
+        assert_eq!((app.client.x, app.client.width), (30, 200));
+    }
+
+    #[test]
+    fn renders_at_many_sizes_without_panic() {
+        for (w, h) in [(158, 53), (158, 40), (158, 22), (110, 40), (90, 20), (100, 14), (200, 100)] {
+            let mut app = busy_app("Quarterly roadmap review with everyone");
+            app.meetings = vec![sync(&app, true)];
+            render(&mut app, w, h);
+        }
+    }
+
     #[test]
     fn tab_completes_only_empty() {
         assert_eq!(complete_title("", Some("1x1 - A".into())), "1x1 - A");
@@ -1286,20 +1642,124 @@ mod tests {
     }
 }
 
-fn shortcut_bar(m: Mode, edit: bool) -> Line<'static> {
-    let key = Style::new().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD);
-    let (tag, bg) = match (m, edit) { (Mode::Normal, true) => (" EDIT ", Color::Yellow), (Mode::Normal, _) => (" NORMAL ", Color::Blue), _ => (" INSERT ", Color::Green) };
-    let mut spans = vec![Span::styled(tag, Style::new().fg(Color::Black).bg(bg).add_modifier(Modifier::BOLD)), Span::raw(" ")];
-    let mut ks = keys(m).to_vec();
-    if edit && m == Mode::Normal {
-        ks.retain(|k| k.0 != "S");
-        ks.splice(0..0, [("S", "update meeting"), ("n", "new meeting")]); // the edit keys come first so a narrow terminal still shows them
+/// A topic block of the shortcut bar; each has a fixed width so chips line up between bands.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Unit {
+    Compose,
+    Room,
+    Meeting,
+    NavSend, // navigate and send stay together
+}
+
+const UNITS: [(Unit, usize); 4] = [(Unit::Compose, 38), (Unit::Room, 28), (Unit::Meeting, 17), (Unit::NavSend, 37)];
+const TAG_W: usize = 10; // mode tag column
+
+/// What the bar needs to know about the app.
+struct Bar {
+    mode: Mode,
+    edit: bool,
+    only_mine: bool,
+    teams: bool,
+    series: Option<bool>, // Some = the cursor is on a meeting you organize (true = it is a series)
+}
+
+/// Units laid out left to right; one that does not fit in `width - TAG_W` starts the next band.
+fn bar_bands(width: usize) -> Vec<Vec<Unit>> {
+    let cap = width.saturating_sub(TAG_W);
+    let mut bands: Vec<Vec<Unit>> = vec![vec![]];
+    let mut used = 0;
+    for (u, w) in UNITS {
+        if used > 0 && used + w > cap { bands.push(vec![]); used = 0; }
+        bands.last_mut().unwrap().push(u);
+        used += w;
     }
-    for (k, d) in ks {
-        spans.push(Span::styled(format!(" {k} "), key));
-        spans.push(Span::styled(format!(" {d}  "), Style::new().fg(Color::Gray)));
+    bands
+}
+
+fn chip(k: &str, label: &str, on: bool) -> Vec<Span<'static>> {
+    let (bg, fg) = if on { (Color::Yellow, Color::Yellow) } else { (Color::Cyan, Color::Gray) };
+    vec![Span::styled(format!(" {k} "), Style::new().fg(Color::Black).bg(bg).add_modifier(Modifier::BOLD)), Span::styled(format!(" {label}"), Style::new().fg(fg))]
+}
+
+/// Cells padded to their column widths (missing cells are blank).
+fn cols(widths: &[usize], cells: Vec<Vec<Span<'static>>>) -> Vec<Span<'static>> {
+    let mut cells = cells.into_iter();
+    let mut out = vec![];
+    for w in widths {
+        let cell = cells.next().unwrap_or_default();
+        let used: usize = cell.iter().map(|s| s.width()).sum();
+        out.extend(cell);
+        out.push(Span::raw(" ".repeat(w.saturating_sub(used))));
     }
-    Line::from(spans)
+    out
+}
+
+fn topic(t: &str, w: usize) -> Vec<Span<'static>> { cols(&[w], vec![vec![Span::styled(t.to_string(), Style::new().fg(Color::DarkGray))]]) }
+
+/// The three lines (topic, chip row 1, chip row 2) of one unit, each exactly the unit's width.
+fn unit_lines(u: Unit, b: &Bar) -> [Vec<Span<'static>>; 3] {
+    match u {
+        Unit::Compose => {
+            let w = [12, 12, 14];
+            [topic("COMPOSE", 38),
+             cols(&w, vec![chip("t", "to", false), chip("s", "subject", false), chip("d", "desc", false)]),
+             cols(&w, vec![chip("r", "repeat", false), chip("x", "drop", false), chip("v", if b.teams { "video on" } else { "video off" }, false)])]
+        }
+        Unit::Room => {
+            let w = [15, 13];
+            [topic("ROOM", 28), cols(&w, vec![chip("p", "room", false), chip("R", "others", false)]), cols(&w, vec![chip("P", "bldg/floor", false)])]
+        }
+        Unit::Meeting => match b.series {
+            None => [topic("", 17), topic("", 17), topic("", 17)],
+            Some(series) => [topic("MEETING", 17), cols(&[17], vec![chip("e", "edit", false)]), if series { cols(&[17], vec![chip("E", "edit series", false)]) } else { topic("", 17) }],
+        },
+        Unit::NavSend => {
+            let w = [16, 12, 9];
+            let mine = if b.only_mine { chip("m", "only mine ON", true) } else { chip("m", "only mine", false) };
+            let send = |c: Vec<Span<'static>>| { let mut v = vec![Span::raw(" ")]; v.extend(c); v };
+            [cols(&[28, 9], vec![vec![Span::styled("NAVIGATE", Style::new().fg(Color::DarkGray))], vec![Span::styled(" SEND", Style::new().fg(Color::DarkGray))]]),
+             cols(&w, vec![chip("Arrows", "move", false), chip("+/-", "length", false), send(chip("S", if b.edit { "save" } else { "send" }, false))]),
+             cols(&w, vec![mine, if b.edit { chip("n", "new", false) } else { vec![] }, send(chip("q", "quit", false))])]
+        }
+    }
+}
+
+/// The shortcut bar: 3 lines per band. Normal mode shows the aligned topic columns; the text modes show their keys in one flow.
+fn shortcut_bar(width: usize, b: &Bar) -> Vec<Line<'static>> {
+    let bands = bar_bands(width);
+    let (tag, bg) = match (b.mode, b.edit) { (Mode::Normal, true) => (" EDIT ", Color::Yellow), (Mode::Normal, _) => (" NORMAL ", Color::Blue), _ => (" INSERT ", Color::Green) };
+    let tag = vec![Span::styled(tag, Style::new().fg(Color::Black).bg(bg).add_modifier(Modifier::BOLD)), Span::raw(" ".repeat(TAG_W - tag.len()))];
+    let blank = || vec![Span::raw(" ".repeat(TAG_W))];
+    let mut out: Vec<Vec<Span<'static>>> = vec![];
+    if b.mode == Mode::Normal {
+        for (i, band) in bands.iter().enumerate() {
+            let mut rows = [if i == 0 { tag.clone() } else { blank() }, blank(), blank()];
+            for u in band {
+                for (r, l) in unit_lines(*u, b).into_iter().enumerate() { rows[r].extend(l); }
+            }
+            out.extend(rows);
+        }
+    } else {
+        let cap = width.saturating_sub(TAG_W);
+        let mut rows = [tag, blank(), blank()];
+        rows[0].push(Span::styled(mode_name(b.mode).to_string(), Style::new().fg(Color::DarkGray)));
+        let (mut r, mut used) = (1, 0);
+        for (k, d) in keys(b.mode) {
+            let w = k.chars().count() + d.chars().count() + 5;
+            if used + w > cap { r += 1; used = 0; }
+            if r > 2 { break; }
+            rows[r].extend(chip(k, d, false));
+            rows[r].push(Span::raw("  "));
+            used += w;
+        }
+        out.extend(rows);
+        out.resize_with(bands.len() * 3, || blank());
+    }
+    out.into_iter().map(Line::from).collect()
+}
+
+fn mode_name(m: Mode) -> &'static str {
+    match m { Mode::Normal => "NORMAL", Mode::People => "TO", Mode::Subject => "SUBJECT", Mode::Desc => "DESCRIPTION", Mode::Repeat => "REPEAT", Mode::Room => "ROOM", Mode::Pick => "CHOOSE ROOM" }
 }
 
 fn mins(t: NaiveDateTime) -> u32 { t.hour() * 60 + t.minute() }
