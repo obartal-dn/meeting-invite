@@ -15,8 +15,11 @@ use graph::{Candidate, NewEvent, Recurrence, Repeat, Until, resolve_all, resolve
 use slots::*;
 
 #[derive(Parser)]
-#[command(name = "meetings-manager", about = "Outlook/Microsoft 365 calendar CLI")]
+#[command(name = "meetings-manager", about = "Outlook/Microsoft 365 calendar CLI", version, disable_version_flag = true)]
 struct Cli {
+    /// Print version
+    #[arg(short = 'v', long = "version", action = clap::ArgAction::Version)]
+    _version: Option<bool>,
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
