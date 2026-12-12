@@ -1075,7 +1075,7 @@ impl App {
             let m = WINDOW.0 + (r / n) as u32 * SLOT;
             if c == self.cur.0 && m >= self.cur.1 && m < self.cur.1 + self.length {
                 if gaps.contains(&r) { *t = " ".repeat(w); }
-                *st = Style::new().fg(Color::White).bg(CURSOR).add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+                *st = Style::new().fg(Color::White).bg(CURSOR).add_modifier(Modifier::BOLD);
             }
         }
         rows
