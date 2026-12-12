@@ -1,0 +1,11 @@
+{
+  "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
+  "name": "meetings-manager",
+  "displayName": "Meetings Manager",
+  "description": "Schedule and edit Outlook meetings, resolve colleagues by name and find mutually free time slots, through the meetings-manager MCP server.",
+  "version": "0.1.0",
+  "category": "management",
+  "author": {
+    "name": "Vitaly Belman"
+  }
+}

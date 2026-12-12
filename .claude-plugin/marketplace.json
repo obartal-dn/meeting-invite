@@ -1,0 +1,20 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "meetings-manager",
+  "description": "Plugin marketplace for meetings-manager: schedule Outlook meetings and find free time from Claude Code.",
+  "version": "1.0.0",
+  "owner": {
+    "name": "Vitaly Belman"
+  },
+  "plugins": [
+    {
+      "name": "meetings-manager",
+      "description": "Schedule and edit Outlook meetings, resolve colleagues by name and find mutually free time slots, through the meetings-manager MCP server.",
+      "author": {
+        "name": "Vitaly Belman"
+      },
+      "category": "management",
+      "source": "./plugins/meetings-manager"
+    }
+  ]
+}

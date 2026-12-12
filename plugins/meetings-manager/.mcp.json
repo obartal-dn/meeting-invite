@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "meetings-manager": {
+      "command": "meetings-manager",
+      "args": ["mcp"]
+    }
+  }
+}
