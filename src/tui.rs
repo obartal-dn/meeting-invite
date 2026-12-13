@@ -113,6 +113,7 @@ struct App {
     edit: Option<Edit>, // Some = editing an existing meeting, None = composing a new one
     pending: Option<Pending>, // confirm modal: replace the input?
     only_mine: bool, // dim other people's meetings (not persisted)
+    active: Option<String>, // id of the selected meeting among those overlapping the cursor slot (None = the default one)
     small: bool, // the terminal is below the minimum size
     client: Rect, // the area everything is drawn in (the whole terminal)
     top: std::cell::Cell<usize>, // first visible slot when the grid scrolls
@@ -156,7 +157,7 @@ impl App {
         let mut a = App {
             tx, mode: Mode::Normal, people: vec![], me: None, query: String::new(), pick: 0, chosen: vec![],
             length: DEFAULT_LENGTH, from, cur: (0, WINDOW.0), title: field(), desc: field(), repeat: None, teams: true, until: String::new(), note: String::new(),
-            days: vec![], avail: vec![], gen_: 0, loading: true, popup: None, sending: false, rooms: vec![], building: crate::config::building(), room_avail: vec![], sel: (0, 0), pinned: None, pick_sel: 0, focus_floor: false, room_tab: false, room_sel: 0, excluded: crate::config::excluded(), draft: vec![], floor: crate::config::floor(), room_on: false, sent: None, meetings: vec![], edit: None, pending: None, only_mine: false, small: false, client: Rect::default(), top: std::cell::Cell::new(0),
+            days: vec![], avail: vec![], gen_: 0, loading: true, popup: None, sending: false, rooms: vec![], building: crate::config::building(), room_avail: vec![], sel: (0, 0), pinned: None, pick_sel: 0, focus_floor: false, room_tab: false, room_sel: 0, excluded: crate::config::excluded(), draft: vec![], floor: crate::config::floor(), room_on: false, sent: None, meetings: vec![], edit: None, pending: None, only_mine: false, active: None, small: false, client: Rect::default(), top: std::cell::Cell::new(0),
         };
         a.days = workdays(from, DAYS_SHOWN);
         let t = a.tx.clone();
@@ -510,14 +511,38 @@ impl App {
             .into_iter().filter(|(_, d)| *d).map(|(k, _)| k).collect()
     }
 
-    /// The meeting at the grid cursor (one you organize wins over others). A meeting off the slot grid
+    /// The meeting selected at the grid cursor: among those overlapping the cursor slot, the active one
+    /// (default: yours first, then the earliest start, then the longer). A meeting off the slot grid
     /// (11:15-11:45) belongs to every slot it overlaps.
-    fn meeting_at(&self) -> Option<&Meeting> { self.meeting_on(self.days[self.cur.0], self.cur.1) }
+    fn meeting_at(&self) -> Option<&Meeting> { let (l, i) = self.selected(); l.get(i).copied() }
 
-    fn meeting_on(&self, d: NaiveDate, minute: u32) -> Option<&Meeting> {
-        let at = d.and_hms_opt(minute / 60, minute % 60, 0)?;
-        let to = at + Duration::minutes(SLOT as i64);
-        self.meetings.iter().filter(|m| m.start < to && m.end > at).min_by_key(|m| !m.mine)
+    /// Your meetings on `d` that the grid draws, with their slot span [first, end).
+    fn day_meetings(&self, d: NaiveDate) -> Vec<(&Meeting, usize, usize)> {
+        self.meetings.iter().filter_map(|m| span(m, d).map(|(f, e)| (m, f, e))).collect()
+    }
+
+    /// Lanes that fit a day column: the terminal's current grid width.
+    fn lane_cap(&self) -> usize {
+        let [_, right] = Layout::horizontal([Constraint::Percentage(35), Constraint::Percentage(65)]).areas(self.client);
+        max_lanes(col_width(right.width.saturating_sub(2) as usize))
+    }
+
+    /// The meetings overlapping the slot at `minute`, left to right as drawn (meetings folded into `+N` last).
+    fn lane_list(&self, d: NaiveDate, minute: u32) -> Vec<&Meeting> {
+        let s = (minute.saturating_sub(WINDOW.0) / SLOT) as usize;
+        let (placed, _) = lay_out(self.day_meetings(d), self.lane_cap());
+        let mut v: Vec<(usize, &Meeting)> = self.day_meetings(d).into_iter().filter(|&(_, f, e)| f <= s && s < e)
+            .map(|(m, ..)| (placed.iter().find(|p| std::ptr::eq(p.m, m)).map_or(usize::MAX, |p| p.lane), m)).collect();
+        v.sort_by_key(|(l, m)| (*l, priority(m)));
+        v.into_iter().map(|(_, m)| m).collect()
+    }
+
+    /// (meetings at the cursor slot left to right, index of the active one).
+    fn selected(&self) -> (Vec<&Meeting>, usize) {
+        let l = self.lane_list(self.days[self.cur.0], self.cur.1);
+        let i = self.active.as_ref().and_then(|a| l.iter().position(|m| m.id == *a))
+            .or_else(|| l.iter().enumerate().min_by_key(|(_, m)| priority(m)).map(|(i, _)| i)).unwrap_or(0);
+        (l, i)
     }
 
     /// `e` edits the meeting under the cursor (one occurrence of a series), `E` the whole series.
@@ -543,6 +568,7 @@ impl App {
         self.cur.0 = self.days.iter().position(|d| *d == date).unwrap_or(0);
         self.length = (((m.end - m.start).num_minutes().max(1) as u32).div_ceil(SLOT) * SLOT).min(WINDOW.1 - WINDOW.0);
         self.cur.1 = (mins(m.start) / SLOT * SLOT).clamp(WINDOW.0, WINDOW.1 - self.length);
+        self.active = Some(m.id.clone());
         self.chosen = m.attendees.clone();
         self.title = field();
         self.title.insert_str(&m.subject);
@@ -614,6 +640,13 @@ impl App {
     }
 
     fn key_slot(&mut self, code: KeyCode) {
+        if matches!(code, KeyCode::Left | KeyCode::Right) {
+            // side-by-side meetings at this slot: the arrow moves between them before it changes day
+            let (l, i) = self.selected();
+            let to = if code == KeyCode::Right { Some(i + 1).filter(|j| *j < l.len()) } else { i.checked_sub(1) };
+            if let Some(j) = to { self.active = Some(l[j].id.clone()); return; }
+        }
+        let old = self.cur.0;
         let (cur, shift) = step(self.cur, code, self.length);
         self.cur = cur;
         match code {
@@ -622,6 +655,14 @@ impl App {
             _ => {}
         }
         self.cur.1 = self.cur.1.min(WINDOW.1 - self.length);
+        // arriving from the left lands on the leftmost meeting, from the right on the rightmost; otherwise
+        // the active one stays while it still overlaps the cursor slot
+        let ids: Vec<String> = self.lane_list(self.days[self.cur.0], self.cur.1).iter().map(|m| m.id.clone()).collect();
+        self.active = match code {
+            KeyCode::Right if self.cur.0 != old => ids.first().cloned(),
+            KeyCode::Left if self.cur.0 != old => ids.last().cloned(),
+            _ => self.active.take().filter(|a| ids.contains(a)),
+        };
         if shift != 0 {
             let from = shift_workday(self.from, shift, local_now().0);
             if from != self.from { self.from = from; self.refresh(); }
@@ -999,82 +1040,115 @@ impl App {
         top
     }
 
-    fn is_mine(&self, d: NaiveDate, minute: u32) -> bool { self.meeting_on(d, minute).is_some_and(|m| m.mine) }
-
-    /// A day as blocks: a run of slots holding the same titled event is one block, every other slot its own.
-    fn blocks(&self, d: NaiveDate) -> Vec<Run> {
+    /// A day's slots outside `cov` as blocks: a run of slots holding the same titled event is one block, every
+    /// other slot its own. Slots drawn by meeting lanes (`cov`) come out as skipped runs.
+    fn blocks(&self, d: NaiveDate, cov: &[bool]) -> Vec<Run> {
         let mut out: Vec<Run> = vec![];
         for i in 0..SLOTS {
             let m = WINDOW.0 + i as u32 * SLOT;
             let tier = self.tier(d, m, SLOT);
-            let title = if tier > 0 { self.title_at(d, m).map(String::from) } else { None };
-            let mid = self.meeting_on(d, m).map(|x| x.id.clone());
+            let title = if tier > 0 && !cov[i] { self.title_at(d, m).map(String::from) } else { None };
             match out.last_mut() {
-                Some(b) if title.is_some() && b.title == title && b.tier == tier && b.mid == mid => b.len += 1,
-                _ => out.push(Run { first: i, len: 1, title, tier, mid }),
+                Some(b) if b.cov == cov[i] && (b.cov || (title.is_some() && b.title == title && b.tier == tier)) => b.len += 1,
+                _ => out.push(Run { first: i, len: 1, title, tier, cov: cov[i] }),
             }
         }
         out
     }
 
-    /// Text of one block over `rows` rows (without the left pad): the title wrapped, then organizer and people count while rows remain.
-    fn block_text(&self, d: NaiveDate, b: &Run, w: usize, rows: usize) -> Vec<String> {
-        let start = WINDOW.0 + b.first as u32 * SLOT;
+    /// Text of one availability block over `rows` rows (without the left pad): the title wrapped.
+    fn block_text(&self, b: &Run, w: usize, rows: usize) -> Vec<String> {
         if b.tier == 0 { return vec!["free".into()]; }
-        if self.only_mine && !self.is_mine(d, start) { return vec!["busy".into()]; }
-        let Some(title) = &b.title else { return vec![if b.tier == 1 { "tentative" } else { "busy" }.into()] };
-        let mut l = wrap_title(title, w, rows);
-        let mut extra = vec![];
-        if let Some(m) = self.meeting_on(d, start) {
-            if !m.organizer.is_empty() { extra.push(m.organizer.clone()); }
-            extra.push(format!("{} people", m.attendees.len() + 1));
+        if self.only_mine { return vec!["busy".into()]; }
+        match &b.title {
+            Some(t) => wrap_title(t, w, rows),
+            None => vec![if b.tier == 1 { "tentative" } else { "busy" }.into()],
         }
+    }
+
+    /// Text of a meeting lane over `rows` rows in `w` columns: the title wrapped, then organizer and people while rows remain.
+    fn meeting_text(&self, m: &Meeting, w: usize, rows: usize) -> Vec<String> {
+        if self.only_mine && !m.mine { return vec!["busy".into()]; }
+        let mut l = wrap_title(&m.subject, w, rows);
+        let extra = [(!m.organizer.is_empty()).then(|| m.organizer.clone()), Some(format!("{} people", m.attendees.len() + 1))];
         let room = rows.saturating_sub(l.len());
-        l.extend(extra.into_iter().take(room));
-        l
+        l.extend(extra.into_iter().flatten().take(room));
+        l.into_iter().map(|t| cut(&t, w)).collect()
     }
 
-    /// Fill kind of a block: None = free, else 0 busy, 1 tentative, 2 mine, 3 dimmed (only mine).
-    fn kind(&self, d: NaiveDate, b: &Run) -> Option<usize> {
+    /// Fill kind of an availability block: None = free, else 0 busy, 1 tentative, 3 dimmed (only mine).
+    fn kind(&self, b: &Run) -> Option<usize> {
         if b.tier == 0 { return None; }
-        let mine = self.is_mine(d, WINDOW.0 + b.first as u32 * SLOT);
-        Some(if self.only_mine && !mine { 3 } else if mine { 2 } else if b.tier == 1 { 1 } else { 0 })
+        Some(if self.only_mine { 3 } else if b.tier == 1 { 1 } else { 0 })
     }
 
-    /// Every row of a day column (SLOTS * n of them): padded text and style, cursor slots highlighted.
+    /// Fill kind of a meeting lane: 2 mine, 3 dimmed (only mine), else by the schedule's tier.
+    fn lane_kind(&self, d: NaiveDate, p: &Placed) -> usize {
+        if p.m.mine { 2 } else if self.only_mine { 3 } else if self.tier(d, WINDOW.0 + p.first as u32 * SLOT, (p.end - p.first) as u32 * SLOT) == 1 { 1 } else { 0 }
+    }
+
+    /// Every row of a day column (SLOTS * n of them) as cells: padded text and style, cursor slots highlighted.
     /// Meetings are filled blocks; with n >= 2 every block reserves its last row as a thin strip (text rows = total - 1),
     /// whether or not another block touches below. At n = 1 nothing is reserved and touching blocks alternate shades.
-    fn column(&self, c: usize, d: NaiveDate, w: usize, n: usize) -> Vec<(String, Style)> {
-        let mut rows = vec![(" ".repeat(w), Style::new()); SLOTS * n];
-        let mut prev: Option<(usize, bool)> = None; // kind and shade of the block above
-        let mut strips = vec![];
-        for b in self.blocks(d).iter() {
-            let Some(kind) = self.kind(d, b) else {
-                rows[b.first * n] = (pad(&format!(" {}", self.block_text(d, b, w, 1)[0]), w), Style::new().fg(Color::Green));
-                prev = None;
+    /// Overlapping meetings of your calendar sit side by side in lanes; everything else is one full-width lane.
+    fn column(&self, c: usize, d: NaiveDate, w: usize, n: usize) -> Vec<Vec<Cell>> {
+        let mut rows: Vec<Vec<Cell>> = vec![vec![Cell::new(" ".repeat(w), Style::new(), 0)]; SLOTS * n];
+        let (placed, clusters) = lay_out(self.day_meetings(d), max_lanes(w));
+        let mut cov = [false; SLOTS];
+        for cl in &clusters { cov[cl.first..cl.end].fill(true); }
+        let runs = self.blocks(d, &cov);
+        // (first slot, lane, is a meeting lane, index): drawn in slot order so shade alternation sees the block above
+        let mut items: Vec<(usize, usize, bool, usize)> = runs.iter().enumerate().filter(|(_, b)| !b.cov).map(|(i, b)| (b.first, 0, false, i))
+            .chain(placed.iter().enumerate().map(|(i, p)| (p.first, p.lane, true, i))).collect();
+        items.sort();
+        let mut prev: [Option<(usize, usize, bool)>; 3] = [None; 3]; // per lane: end slot, kind and shade of the block above
+        let mut cells: Vec<Vec<Cell>> = vec![vec![]; placed.len()];
+        for (first, lane, is_lane, i) in items {
+            let (end, kind) = if is_lane { (placed[i].end, Some(self.lane_kind(d, &placed[i]))) } else { (first + runs[i].len, self.kind(&runs[i])) };
+            let Some(kind) = kind else {
+                rows[first * n] = vec![Cell::new(pad(" free", w), Style::new().fg(Color::Green), 0)];
                 continue;
             };
-            let alt = prev.is_some_and(|(pk, pa)| pk == kind && !pa); // same tint as the neighbour above: flip the shade
-            prev = Some((kind, alt));
-            let (bg, fg) = FILLS[kind];
-            let bg = if alt { lighter(bg) } else { bg };
-            let total = b.len * n;
-            let strip = n >= 2;
-            let text = self.block_text(d, b, w.saturating_sub(1), total - strip as usize);
-            for i in 0..total {
-                rows[b.first * n + i] = if strip && i == total - 1 {
-                    strips.push(b.first * n + i);
-                    ("\u{2580}".repeat(w), Style::new().fg(bg))
-                } else {
-                    (pad(&format!(" {}", text.get(i).map_or("", String::as_str)), w), Style::new().fg(fg).bg(bg))
-                };
+            let alt = prev[lane].is_some_and(|(e, k, a)| e == first && k == kind && !a); // same tint as the block above: flip the shade
+            prev[lane] = Some((end, kind, alt));
+            let lw = if is_lane { lane_widths(w, clusters[placed[i].cl].lanes)[lane] } else { w };
+            let (total, strip) = ((end - first) * n, n >= 2);
+            let rows_for_text = total - strip as usize;
+            let text = if is_lane { self.meeting_text(placed[i].m, lw.saturating_sub(1), rows_for_text) } else { self.block_text(&runs[i], lw.saturating_sub(1), rows_for_text) };
+            let block = block_cells(kind, alt, lw, lane, &text, total, strip);
+            if is_lane { cells[i] = block } else { for (j, cell) in block.into_iter().enumerate() { rows[first * n + j] = vec![cell]; } }
+        }
+        let mut lanes_at = vec![0usize; SLOTS * n]; // lanes in the cluster a row belongs to (0 = no cluster)
+        for (ci, cl) in clusters.iter().enumerate() {
+            let lw = lane_widths(w, cl.lanes);
+            for s in cl.first..cl.end {
+                for r in 0..n {
+                    let mut row = vec![];
+                    for (l, &x) in lw.iter().enumerate() {
+                        if l > 0 { row.push(Cell::new(" ".into(), Style::new(), GAP)); }
+                        let at = placed.iter().position(|p| p.cl == ci && p.lane == l && p.first <= s && s < p.end);
+                        row.push(at.map_or_else(|| Cell::new(" ".repeat(x), Style::new(), l), |pi| cells[pi][(s - placed[pi].first) * n + r].clone()));
+                    }
+                    rows[s * n + r] = row;
+                    lanes_at[s * n + r] = cl.lanes;
+                }
+            }
+            if !cl.folded.is_empty() { // meetings beyond the lanes: `+N` in the last lane's first row of the region
+                let x = lw[cl.lanes - 1];
+                if let Some(cell) = rows[cl.fold_at * n].iter_mut().find(|x| x.lane == cl.lanes - 1) { cell.t = pad(&cut(&format!(" +{}", cl.folded.len()), x), x); }
             }
         }
-        for (r, (_, st)) in rows.iter_mut().enumerate() {
-            let m = WINDOW.0 + (r / n) as u32 * SLOT;
-            if c == self.cur.0 && m >= self.cur.1 && m < self.cur.1 + self.length {
-                // the reserved row stays a half-height strip, in the cursor blue
-                *st = if strips.contains(&r) { Style::new().fg(CURSOR) } else { Style::new().fg(Color::White).bg(CURSOR).add_modifier(Modifier::BOLD) };
+        if c == self.cur.0 {
+            // the selection is the active meeting's lane slice (the whole row where there are no lanes)
+            let al = self.meeting_at().and_then(|a| placed.iter().find(|p| std::ptr::eq(p.m, a))).map(|p| p.lane);
+            for (r, row) in rows.iter_mut().enumerate() {
+                let m = WINDOW.0 + (r / n) as u32 * SLOT;
+                if m < self.cur.1 || m >= self.cur.1 + self.length { continue; }
+                for cell in row.iter_mut() {
+                    if al.is_some_and(|a| lanes_at[r] > a && cell.lane != a) { continue; }
+                    // the reserved row stays a half-height strip, in the cursor blue
+                    cell.st = if cell.strip { Style::new().fg(CURSOR) } else { Style::new().fg(Color::White).bg(CURSOR).add_modifier(Modifier::BOLD) };
+                }
             }
         }
         rows
@@ -1089,14 +1163,13 @@ impl App {
                 .chain(self.days.iter().map(|&d| day_header(d, today, w)).flat_map(|h| [h, Span::raw(" ")]))
                 .collect::<Vec<_>>(),
         )];
-        let cols: Vec<Vec<(String, Style)>> = self.days.iter().enumerate().map(|(c, &d)| self.column(c, d, w, n)).collect();
+        let cols: Vec<Vec<Vec<Cell>>> = self.days.iter().enumerate().map(|(c, &d)| self.column(c, d, w, n)).collect();
         for s in top..(top + slots).min(SLOTS) {
             for r in 0..n {
                 let gutter = if r == 0 { format!("{}  ", hhmm(WINDOW.0 + s as u32 * SLOT)) } else { " ".repeat(7) };
                 let mut spans = vec![Span::styled(gutter, Style::new().fg(Color::DarkGray))];
                 for col in &cols {
-                    let (t, st) = col[s * n + r].clone();
-                    spans.push(Span::styled(t, st));
+                    spans.extend(col[s * n + r].iter().map(|c| Span::styled(c.t.clone(), c.st)));
                     spans.push(Span::raw(" "));
                 }
                 l.push(Line::from(spans));
@@ -1114,9 +1187,11 @@ impl App {
         if self.loading { return Line::styled(format!("{head}loading availability..."), tint); }
         if let Some(m) = self.meeting_at() {
             let who = if m.organizer.is_empty() { "unknown".to_string() } else { m.organizer.clone() };
-            let tail = format!("  Organizer: {who}{}", if m.mine { " (you)  press e to edit" } else { "" });
-            let budget = width.saturating_sub(head.width() + tail.width());
-            return Line::styled(format!("{head}{}{tail}", cut(&m.subject, budget)), if m.mine { Style::new().fg(Color::Cyan) } else { tint });
+            let (list, i) = self.selected();
+            let (pre, hint) = if list.len() > 1 { (format!("[{}/{}] ", i + 1, list.len()), "  arrows: switch") } else { (String::new(), "") };
+            let tail = format!("  Organizer: {who}{}{hint}", if m.mine { " (you)  press e to edit" } else { "" });
+            let budget = width.saturating_sub(head.width() + pre.width() + tail.width());
+            return Line::styled(format!("{head}{pre}{}{tail}", cut(&m.subject, budget)), if m.mine { Style::new().fg(Color::Cyan) } else { tint });
         }
         if t > 0 && let Some(title) = self.title_at(day, self.cur.1) {
             return Line::styled(format!("{head}{}", cut(title, width.saturating_sub(head.width()))), tint);
@@ -1140,13 +1215,97 @@ fn lighter(c: Color) -> Color {
     Color::Rgb(r.saturating_add(22), g.saturating_add(22), b.saturating_add(22))
 }
 
-/// A run of slots in one day column.
+/// A run of slots in one day column that are not drawn as meeting lanes.
 struct Run {
     first: usize,
     len: usize,
     title: Option<String>,
     tier: u8,
-    mid: Option<String>, // id of the meeting in these slots; a run never spans two
+    cov: bool, // these slots belong to meeting lanes: nothing to draw here
+}
+
+/// One cell of a day-column row: text, style, whether it is a reserved half-height strip, and its lane (GAP between lanes).
+#[derive(Clone)]
+struct Cell {
+    t: String,
+    st: Style,
+    strip: bool,
+    lane: usize,
+}
+
+const GAP: usize = usize::MAX;
+
+impl Cell {
+    fn new(t: String, st: Style, lane: usize) -> Self { Cell { t, st, strip: false, lane } }
+}
+
+/// Selection order among meetings overlapping a slot: yours, then the earliest start, then the longer.
+fn priority(m: &Meeting) -> (bool, NaiveDateTime, std::cmp::Reverse<Duration>) { (!m.mine, m.start, std::cmp::Reverse(m.end - m.start)) }
+
+/// The slots [first, end) of day `d` that `m` covers (clipped to the shown hours), None when it does not show.
+fn span(m: &Meeting, d: NaiveDate) -> Option<(usize, usize)> {
+    let s = match m.start.date() { x if x < d => 0, x if x == d => mins(m.start), _ => return None };
+    let e = match m.end.date() { x if x > d => 24 * 60, x if x == d => mins(m.end), _ => return None };
+    let (s, e) = (s.max(WINDOW.0), e.min(WINDOW.1));
+    (e > s).then(|| (((s - WINDOW.0) / SLOT) as usize, (e - WINDOW.0).div_ceil(SLOT) as usize))
+}
+
+/// A meeting in a lane of its cluster.
+struct Placed<'a> {
+    m: &'a Meeting,
+    first: usize,
+    end: usize,
+    lane: usize,
+    cl: usize,
+}
+
+/// A group of chained overlapping meetings: it shares one lane split over the slots [first, end).
+struct Cluster<'a> {
+    first: usize,
+    end: usize,
+    lanes: usize,
+    folded: Vec<&'a Meeting>, // overlapping beyond the lanes, shown as `+N`
+    fold_at: usize, // first slot where one was folded
+}
+
+/// Greedy interval coloring: meetings (with their slot spans) ordered by start, yours first on ties, then the longer,
+/// each take the lowest lane free at its start; with `cap` lanes busy it is folded into its cluster's `+N`.
+fn lay_out(mut ms: Vec<(&Meeting, usize, usize)>, cap: usize) -> (Vec<Placed<'_>>, Vec<Cluster<'_>>) {
+    ms.sort_by_key(|(m, ..)| (m.start, !m.mine, std::cmp::Reverse(m.end - m.start)));
+    let (mut placed, mut cls): (Vec<Placed>, Vec<Cluster>) = (vec![], vec![]);
+    let mut lane_end = vec![0usize; cap.max(1)];
+    for (m, f, e) in ms {
+        if cls.last().is_none_or(|c| f >= c.end) { cls.push(Cluster { first: f, end: e, lanes: 1, folded: vec![], fold_at: f }); }
+        let ci = cls.len() - 1;
+        cls[ci].end = cls[ci].end.max(e);
+        match lane_end.iter().position(|&x| x <= f) {
+            Some(l) => { lane_end[l] = e; cls[ci].lanes = cls[ci].lanes.max(l + 1); placed.push(Placed { m, first: f, end: e, lane: l, cl: ci }); }
+            None => { if cls[ci].folded.is_empty() { cls[ci].fold_at = f; } cls[ci].folded.push(m); }
+        }
+    }
+    (placed, cls)
+}
+
+/// Lanes a column `w` wide can hold: up to 3, each at least 5 wide plus a 1-cell gap between lanes.
+fn max_lanes(w: usize) -> usize { ((w + 1) / 6).clamp(1, 3) }
+
+/// Widths of `l` lanes in a column `w` wide, 1 gap cell between lanes; the last lane takes any remainder.
+fn lane_widths(w: usize, l: usize) -> Vec<usize> {
+    let base = w.saturating_sub(l - 1) / l;
+    let mut v = vec![base; l];
+    v[l - 1] += w.saturating_sub(l - 1) - base * l;
+    v
+}
+
+/// The rows of one block `lw` wide: text rows, then (from 2 rows per slot) the reserved half-height strip.
+fn block_cells(kind: usize, alt: bool, lw: usize, lane: usize, text: &[String], total: usize, strip: bool) -> Vec<Cell> {
+    let (bg, fg) = FILLS[kind];
+    let bg = if alt { lighter(bg) } else { bg };
+    (0..total).map(|i| if strip && i == total - 1 {
+        Cell { t: "\u{2580}".repeat(lw), st: Style::new().fg(bg), strip: true, lane }
+    } else {
+        Cell::new(pad(&cut(&format!(" {}", text.get(i).map_or("", String::as_str)), lw), lw), Style::new().fg(fg).bg(bg), lane)
+    }).collect()
 }
 
 /// Rows per slot: whatever the terminal height leaves after the fixed rows, 1 to 4.
@@ -1384,6 +1543,7 @@ mod tests {
         app.excluded.clear(); // App::new reads the real config
         app.loading = false;
         app.cur = (0, 11 * 60);
+        app.client = Rect::new(0, 0, 158, 53); // lane navigation needs the grid width
         app
     }
 
@@ -1571,16 +1731,12 @@ mod tests {
     fn meeting_block_spans_rows_and_shows_details() {
         let mut app = busy_app("Quarterly roadmap review with everyone");
         let mut m = sync(&app, true);
+        m.subject = "Quarterly roadmap review with everyone".into();
         m.end = m.start + Duration::minutes(90);
         m.attendees = vec![m.attendees[0].clone(), m.attendees[0].clone()];
-        app.meetings = vec![m];
-        let day = app.days[0];
-        let b = app.blocks(day).into_iter().find(|b| b.len == 3).unwrap();
-        assert_eq!(b.first, 4);
-        let lines = app.block_text(day, &b, 14, 6); // N = 2: 3 slots x 2 rows
-        assert_eq!(lines, ["Quarterly", "roadmap review", "with everyone", "Vitaly", "3 people"]);
-        let lines = app.block_text(day, &b, 14, 2);
-        assert_eq!(lines, ["Quarterly", "roadmap revie…"]);
+        app.meetings = vec![m.clone()];
+        assert_eq!(app.meeting_text(&m, 14, 6), ["Quarterly", "roadmap review", "with everyone", "Vitaly", "3 people"]);
+        assert_eq!(app.meeting_text(&m, 14, 2), ["Quarterly", "roadmap revie…"]);
         // the grid draws the block over its rows
         let s = render(&mut app, 158, 53);
         assert!(s.contains("Quarterly") && s.contains("3 people") && !s.contains("above"));
@@ -1602,19 +1758,21 @@ mod tests {
     fn blocks_have_no_time_line_and_order_their_rows() {
         let mut app = busy_app("Quarterly roadmap review");
         let mut m = sync(&app, false);
+        m.subject = "Quarterly roadmap review".into();
         m.end = m.start + Duration::minutes(90);
         m.attendees = vec![m.attendees[0].clone()];
-        app.meetings = vec![m];
-        let day = app.days[0];
-        let b = app.blocks(day).into_iter().find(|b| b.len == 3).unwrap();
+        app.meetings = vec![m.clone()];
         for rows in 1..=6 {
-            let l = app.block_text(day, &b, 40, rows);
+            let l = app.meeting_text(&m, 40, rows);
             assert!(l.iter().all(|t| !t.contains("11:00")), "{l:?}");
             assert_eq!(l, ["Quarterly roadmap review", "Vitaly", "2 people"][..rows.min(3)].to_vec());
         }
-        assert_eq!(app.block_text(day, &b, 12, 3), ["Quarterly", "roadmap", "review"]);
-        assert_eq!(app.block_text(day, &b, 12, 2), ["Quarterly", "roadmap…"]);
+        m.subject = "Quarterly roadmap review".into();
+        assert_eq!(app.meeting_text(&m, 12, 3), ["Quarterly", "roadmap", "review"]);
+        assert_eq!(app.meeting_text(&m, 12, 2), ["Quarterly", "roadmap…"]);
     }
+
+    fn rt(col: &[Vec<Cell>], r: usize) -> String { col[r].iter().map(|c| c.t.as_str()).collect() }
 
     #[test]
     fn every_block_reserves_its_last_row_from_n2() {
@@ -1622,20 +1780,20 @@ mod tests {
         let day = app.days[0];
         for n in [2usize, 3, 4] {
             let col = app.column(1, day, 17, n);
-            let strip = |r: usize, f: Color| col[r].0.chars().all(|c| c == '\u{2580}') && col[r].1.fg == Some(f) && col[r].1.bg.is_none();
+            let strip = |r: usize, f: Color| col[r].len() == 1 && col[r][0].strip && rt(&col, r).chars().all(|c| c == '\u{2580}') && col[r][0].st.fg == Some(f) && col[r][0].st.bg.is_none();
             assert!(strip(n - 1, FILLS[0].0), "n={n}: last row of Alpha is a strip");
             assert!(strip(2 * n - 1, lighter(FILLS[0].0)), "n={n}: Beta touches nothing below and still has its strip");
             assert!(strip(5 * n - 1, FILLS[1].0), "n={n}: so does Gamma (two slots, one strip)");
             assert!(!strip(4 * n - 1, FILLS[1].0));
-            assert_eq!(col[0].0.trim(), "Alpha");
-            assert_eq!(col[n].0.trim(), "Beta");
-            assert!(col[2 * n].0.contains("free"));
+            assert_eq!(rt(&col, 0).trim(), "Alpha");
+            assert_eq!(rt(&col, n).trim(), "Beta");
+            assert!(rt(&col, 2 * n).contains("free"));
         }
         let col = app.column(1, day, 17, 1);
-        assert!(col.iter().all(|(t, _)| !t.contains('\u{2580}')));
+        assert!((0..SLOTS).all(|r| !rt(&col, r).contains('\u{2580}')));
         // same tint, N=1: the shades alternate so the blocks never fuse
-        assert_ne!(col[0].1.bg, col[1].1.bg);
-        assert_eq!(col[0].1.bg, Some(FILLS[0].0));
+        assert_ne!(col[0][0].st.bg, col[1][0].st.bg);
+        assert_eq!(col[0][0].st.bg, Some(FILLS[0].0));
     }
 
     #[test]
@@ -1645,7 +1803,7 @@ mod tests {
             for (k, slots) in [1usize, 2, 3].into_iter().enumerate() {
                 let app = app_with(&[(0, slots, &"word ".repeat(40), '2')]);
                 let col = app.column(1, app.days[0], 17, n);
-                let text = (0..slots * n).filter(|&r| !col[r].0.contains('\u{2580}') && !col[r].0.trim().is_empty()).count();
+                let text = (0..slots * n).filter(|&r| !col[r][0].strip && !rt(&col, r).trim().is_empty()).count();
                 assert_eq!(text, want[k], "n={n} slots={slots}");
             }
         }
@@ -1656,10 +1814,10 @@ mod tests {
         let mut app = app_with(&[(0, 1, "Alpha", '2'), (1, 1, "Beta", '2')]);
         app.cur = (0, WINDOW.0);
         let col = app.column(0, app.days[0], 17, 2);
-        assert_eq!((col[0].1.bg, col[0].1.fg), (Some(CURSOR), Some(Color::White)));
-        assert!(col[1].0.chars().all(|c| c == '\u{2580}') && col[1].1.fg == Some(CURSOR) && col[1].1.bg.is_none());
-        assert_eq!(col[2].1.bg, Some(lighter(FILLS[0].0))); // Beta is outside the cursor
-        assert!(col[3].1.fg == Some(lighter(FILLS[0].0)));
+        assert_eq!((col[0][0].st.bg, col[0][0].st.fg), (Some(CURSOR), Some(Color::White)));
+        assert!(col[1][0].strip && col[1][0].st.fg == Some(CURSOR) && col[1][0].st.bg.is_none());
+        assert_eq!(col[2][0].st.bg, Some(lighter(FILLS[0].0))); // Beta is outside the cursor
+        assert!(col[3][0].st.fg == Some(lighter(FILLS[0].0)));
     }
 
     #[test]
@@ -1667,18 +1825,18 @@ mod tests {
         let mut app = app_with(&[(0, 1, "Alpha", '2'), (2, 1, "Beta", '1'), (4, 1, "Mine", '2')]);
         app.meetings = vec![sync(&app, true)]; // 11:00 = slot 4
         let col = app.column(1, app.days[0], 17, 2);
-        assert_eq!(col[0].1.bg, Some(FILLS[0].0));
-        assert_eq!(col[4].1.bg, Some(FILLS[1].0));
-        assert_eq!(col[8].1.bg, Some(FILLS[2].0));
-        assert_eq!(col[2].1.bg, None); // free: no fill
+        assert_eq!(col[0][0].st.bg, Some(FILLS[0].0));
+        assert_eq!(col[4][0].st.bg, Some(FILLS[1].0));
+        assert_eq!(col[8][0].st.bg, Some(FILLS[2].0));
+        assert_eq!(col[2][0].st.bg, None); // free: no fill
         // every cell row is exactly the column width, and the cursor is a different fill
-        assert!(col.iter().all(|(t, _)| t.width() == 17));
+        assert!((0..col.len()).all(|r| rt(&col, r).width() == 17));
         app.cur = (0, WINDOW.0 + 4 * SLOT);
         let cur = app.column(0, app.days[0], 17, 2);
-        assert_eq!(cur[8].1.bg, Some(CURSOR));
+        assert_eq!(cur[8][0].st.bg, Some(CURSOR));
         assert!(!FILLS.iter().any(|f| f.0 == CURSOR));
-        assert!(cur[8].1.add_modifier.contains(Modifier::BOLD));
-        assert!(cur.iter().all(|(t, _)| t.width() == 17));
+        assert!(cur[8][0].st.add_modifier.contains(Modifier::BOLD));
+        assert!((0..cur.len()).all(|r| rt(&cur, r).width() == 17));
     }
 
     #[test]
@@ -1686,11 +1844,11 @@ mod tests {
         let mut app = app_with(&[(0, 1, "Alpha", '2')]);
         for n in 1..=4 {
             let col = app.column(1, app.days[0], 17, n);
-            assert_eq!(col[0].0, format!(" {:<16}", "Alpha"));
-            assert_eq!(col[n].0, format!(" {:<16}", "free"));
+            assert_eq!(rt(&col, 0), format!(" {:<16}", "Alpha"));
+            assert_eq!(rt(&col, n), format!(" {:<16}", "free"));
         }
         app.cur = (0, WINDOW.0 + SLOT); // cursor on a free cell keeps the pad
-        assert_eq!(app.column(0, app.days[0], 17, 2)[2].0, format!(" {:<16}", "free"));
+        assert_eq!(rt(&app.column(0, app.days[0], 17, 2), 2), format!(" {:<16}", "free"));
     }
 
     #[test]
@@ -1719,16 +1877,14 @@ mod tests {
     fn only_mine_dims_other_peoples_meetings() {
         let mut app = busy_app("Secret project");
         let day = app.days[0];
-        let b = app.blocks(day).into_iter().find(|b| b.len == 3).unwrap();
-        assert!(app.block_text(day, &b, 12, 1)[0].starts_with("Secret"));
-        app.only_mine = true;
-        assert_eq!(app.block_text(day, &b, 12, 1), ["busy"]);
-        assert_eq!(app.kind(day, &b), Some(3));
         let col = app.column(1, day, 17, 2);
-        assert_eq!((col[8].0.trim(), col[8].1.bg), ("busy", Some(FILLS[3].0)));
+        assert!(rt(&col, 8).trim().starts_with("Secret"));
+        app.only_mine = true;
+        let col = app.column(1, day, 17, 2);
+        assert_eq!((rt(&col, 8).trim(), col[8][0].st.bg), ("busy", Some(FILLS[3].0)));
         app.meetings = vec![sync(&app, true)]; // 11:00 is mine: shown as usual
-        assert!(app.block_text(day, &b, 12, 1)[0].starts_with("Secret"));
-        assert_eq!(app.kind(day, &b), Some(2));
+        let col = app.column(1, day, 17, 2);
+        assert_eq!((rt(&col, 8).trim(), col[8][0].st.bg), ("Sync", Some(FILLS[2].0)));
         app.only_mine = false;
         press(&mut app, KeyCode::Char('m'));
         assert!(app.only_mine);
@@ -1736,6 +1892,224 @@ mod tests {
         assert!(s.contains("ONLY MINE (m)") && s.contains("only mine ON"));
         press(&mut app, KeyCode::Char('m'));
         assert!(!app.only_mine);
+    }
+
+    /// A meeting on day 0 of `app` (or `day`) from h:m for `len` minutes.
+    fn meet(app: &App, day: usize, id: &str, h: u32, m: u32, len: i64, mine: bool) -> Meeting {
+        let start = app.days[day].and_hms_opt(h, m, 0).unwrap();
+        Meeting { id: id.into(), subject: id.into(), start, end: start + Duration::minutes(len), attendees: vec![], room: None, teams: false, recurrence: None,
+            custom_rule: false, series: false, master: None, mine, organizer: "Org".into(), body: String::new() }
+    }
+
+    fn lane_of(app: &App, id: &str, cap: usize) -> (usize, usize) {
+        let (placed, cls) = lay_out(app.day_meetings(app.days[0]), cap);
+        let p = placed.iter().find(|p| p.m.id == id).unwrap();
+        (p.lane, cls[p.cl].lanes)
+    }
+
+    #[test]
+    fn lanes_are_assigned_greedily() {
+        let mut app = fresh();
+        app.meetings = vec![meet(&app, 0, "B", 10, 30, 60, false), meet(&app, 0, "A", 10, 0, 60, true)];
+        assert_eq!((lane_of(&app, "A", 3), lane_of(&app, "B", 3)), ((0, 2), (1, 2)));
+        // three overlapping
+        app.meetings.push(meet(&app, 0, "C", 10, 30, 30, false));
+        assert_eq!((lane_of(&app, "A", 3).0, lane_of(&app, "B", 3).0, lane_of(&app, "C", 3)), (0, 1, (2, 3)));
+        // four: the fourth folds into +N
+        app.meetings.push(meet(&app, 0, "D", 10, 30, 30, false));
+        let (placed, cls) = lay_out(app.day_meetings(app.days[0]), 3);
+        assert_eq!((placed.len(), cls.len(), cls[0].folded.len(), cls[0].lanes), (3, 1, 1, 3));
+        // mine first on equal starts, then the longer
+        app.meetings = vec![meet(&app, 0, "short", 10, 0, 30, false), meet(&app, 0, "long", 10, 0, 60, false), meet(&app, 0, "mine", 10, 0, 30, true)];
+        assert_eq!((lane_of(&app, "mine", 3).0, lane_of(&app, "long", 3).0, lane_of(&app, "short", 3).0), (0, 1, 2));
+        // chain: A overlaps B, B overlaps C, A does not overlap C: C reuses lane 0
+        app.meetings = vec![meet(&app, 0, "A", 10, 0, 60, false), meet(&app, 0, "B", 10, 30, 90, false), meet(&app, 0, "C", 11, 0, 90, false)];
+        assert_eq!((lane_of(&app, "A", 3), lane_of(&app, "B", 3), lane_of(&app, "C", 3)), ((0, 2), (1, 2), (0, 2)));
+        // touching meetings do not overlap: separate full-width clusters
+        app.meetings = vec![meet(&app, 0, "A", 10, 0, 60, false), meet(&app, 0, "B", 11, 0, 60, false)];
+        assert_eq!((lane_of(&app, "A", 3), lane_of(&app, "B", 3)), ((0, 1), (0, 1)));
+    }
+
+    #[test]
+    fn lane_widths_split_the_column() {
+        assert_eq!(lane_widths(17, 1), [17]);
+        assert_eq!(lane_widths(17, 2), [8, 8]);
+        assert_eq!(lane_widths(17, 3), [5, 5, 5]);
+        assert_eq!(lane_widths(18, 2), [8, 9]);
+        assert_eq!([10, 11, 16, 17, 40].map(max_lanes), [1, 2, 2, 3, 3]);
+        for w in 10..60 { for l in 1..=max_lanes(w) { let v = lane_widths(w, l); assert!(v.iter().all(|x| *x >= 5 || l == 1) && v.iter().sum::<usize>() + l - 1 == w, "{w} {l}"); } }
+        // 17 wide: 8|1|8 and 5|1|5|1|5 on screen
+        let mut app = fresh();
+        app.meetings = vec![meet(&app, 0, "A", 10, 0, 60, false), meet(&app, 0, "B", 10, 30, 60, false)];
+        let col = app.column(1, app.days[0], 17, 2);
+        assert_eq!(col[4].iter().map(|c| c.t.width()).collect::<Vec<_>>(), [8, 1, 8]);
+        app.meetings.push(meet(&app, 0, "C", 10, 30, 60, false));
+        let col = app.column(1, app.days[0], 17, 2);
+        assert_eq!(col[6].iter().map(|c| c.t.width()).collect::<Vec<_>>(), [5, 1, 5, 1, 5]);
+    }
+
+    #[test]
+    fn lanes_span_each_meetings_true_rows() {
+        let mut app = fresh();
+        app.meetings = vec![meet(&app, 0, "A", 10, 0, 60, true), meet(&app, 0, "B", 10, 30, 60, false)]; // A slots 2-3, B slots 3-4
+        let col = app.column(1, app.days[0], 17, 2);
+        assert_eq!(col[0].len(), 1); // outside the cluster: one full-width lane
+        assert_eq!(col[4].iter().map(|c| c.t.trim()).collect::<Vec<_>>(), ["A", "", ""]); // A starts at slot 2, B is not there yet
+        assert_eq!((col[4][2].st.bg, col[4][0].st.bg), (None, Some(FILLS[2].0)));
+        assert_eq!(col[6][2].t.trim(), "B"); // B starts at slot 3
+        assert!(col[7][0].strip && col[9][2].strip); // each lane's reserved row: A's last row (slot 3), B's last row (slot 4)
+        assert!(!col[8][0].strip && col[8][0].st.bg == None); // below A's end the lane is empty
+        assert_eq!(col[8][2].st.bg, Some(FILLS[1].0)); // B continues
+        assert_eq!(col[10].len(), 1); // the column is a single lane again
+        for n in 1..=4 { assert!(app.column(1, app.days[0], 17, n).iter().enumerate().all(|(r, _)| rt(&app.column(1, app.days[0], 17, n), r).width() == 17)); }
+    }
+
+    #[test]
+    fn four_overlapping_fold_into_a_marker() {
+        let mut app = fresh();
+        app.meetings = (0..5).map(|i| meet(&app, 0, &format!("M{i}"), 10, 0, 60, false)).collect();
+        let col = app.column(1, app.days[0], 17, 2);
+        assert_eq!(col[4].len(), 5); // three lanes
+        assert_eq!(col[4][4].t.trim(), "+2");
+        assert_ne!(col[5][4].t.trim(), "+2"); // only the first row
+        assert_eq!(col[4][0].t.trim(), "M0");
+        let (l, i) = { app.cur = (0, 10 * 60); let (l, i) = app.selected(); (l.iter().map(|m| m.id.clone()).collect::<Vec<_>>(), i) };
+        assert_eq!((l, i), (["M0", "M1", "M2", "M3", "M4"].map(String::from).to_vec(), 0)); // folded ones are still selectable, last
+    }
+
+    #[test]
+    fn arrows_walk_the_lanes_then_the_days() {
+        let mut app = fresh();
+        app.meetings = vec![meet(&app, 0, "A", 10, 0, 60, true), meet(&app, 0, "B", 10, 30, 60, false), meet(&app, 1, "X", 10, 0, 60, false), meet(&app, 1, "Y", 10, 30, 60, false)];
+        app.cur = (0, 10 * 60 + 30);
+        let active = |app: &App| { let (l, i) = app.selected(); (app.cur.0, l[i].id.clone(), l.len()) };
+        assert_eq!(active(&app), (0, "A".into(), 2)); // default: yours
+        press(&mut app, KeyCode::Right);
+        assert_eq!(active(&app), (0, "B".into(), 2));
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Down); // 11:00: only B is there, it stays
+        assert_eq!((app.cur.1, active(&app).1), (11 * 60, "B".to_string()));
+        press(&mut app, KeyCode::Up); // 10:30 again: B is still active although A is the default
+        assert_eq!(active(&app).1, "B");
+        press(&mut app, KeyCode::Up); // 10:00: B is not there, back to the default
+        assert_eq!((app.cur.1, active(&app).1, app.active.clone()), (10 * 60, "A".to_string(), None));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Right); // to B, then the next arrow goes on to the next day
+        press(&mut app, KeyCode::Right);
+        assert_eq!(active(&app), (1, "X".into(), 2)); // arrived from the left: leftmost lane
+        press(&mut app, KeyCode::Right);
+        assert_eq!(active(&app).1, "Y");
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Left); // back into day 0 from the right: rightmost lane
+        assert_eq!(active(&app), (0, "B".into(), 2));
+        // one meeting or none: arrows change the day as ever
+        app.cur = (0, 12 * 60);
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.cur, (1, 12 * 60));
+        app.cur = (1, 10 * 60); // X alone
+        press(&mut app, KeyCode::Left);
+        assert_eq!(app.cur.0, 0);
+        // Tab does nothing in the grid
+        let before = (app.cur, app.active.clone());
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::BackTab);
+        assert_eq!((app.cur, app.active.clone()), before);
+    }
+
+    #[test]
+    fn cursor_highlights_only_the_active_lane() {
+        let mut app = fresh();
+        app.meetings = vec![meet(&app, 0, "A", 10, 0, 60, true), meet(&app, 0, "B", 10, 30, 60, false)];
+        app.cur = (0, 10 * 60 + 30);
+        let col = app.column(0, app.days[0], 17, 2); // slot 3 = rows 6, 7; A (default) is active
+        assert_eq!(col[6][0].st.bg, Some(CURSOR));
+        assert_eq!(col[6][2].st.bg, Some(FILLS[1].0)); // B keeps its tint
+        assert_eq!(col[6][1].st.bg, None); // so does the gap
+        assert!(col[7][0].strip && col[7][0].st.fg == Some(CURSOR) && col[7][0].st.bg.is_none()); // the reserved row is a blue half strip
+        assert_eq!(col[8][0].st.bg, None);
+        press(&mut app, KeyCode::Right);
+        let col = app.column(0, app.days[0], 17, 2);
+        assert_eq!((col[6][0].st.bg, col[6][2].st.bg), (Some(FILLS[2].0), Some(CURSOR)));
+        assert!(col[7][2].st.bg == Some(CURSOR) && !col[7][2].strip);
+    }
+
+    #[test]
+    fn e_edits_the_active_meeting_and_the_chip_follows_it() {
+        let mut app = fresh();
+        app.meetings = vec![meet(&app, 0, "A", 11, 0, 60, false), meet(&app, 0, "B", 11, 0, 30, true)];
+        app.cur = (0, 11 * 60);
+        assert_eq!(app.meeting_at().map(|m| m.id.as_str()), Some("B")); // yours first
+        assert_eq!(app.bar().series, Some(false));
+        press(&mut app, KeyCode::Right); // lane order: B (mine, first), A
+        assert_eq!(app.meeting_at().map(|m| m.id.as_str()), Some("A"));
+        assert_eq!(app.bar().series, None); // not yours: no e chip
+        press(&mut app, KeyCode::Char('e'));
+        assert!(app.edit.is_none() && app.note.contains("not the organizer"));
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Char('e'));
+        assert_eq!(app.edit.as_ref().map(|e| e.meeting.id.as_str()), Some("B"));
+        // the other one is also yours: E/e pick it when it is active
+        let mut app = fresh();
+        app.meetings = vec![meet(&app, 0, "A", 11, 0, 60, true), meet(&app, 0, "B", 11, 0, 30, true)];
+        app.cur = (0, 11 * 60);
+        press(&mut app, KeyCode::Right);
+        let first = app.meeting_at().unwrap().id.clone();
+        press(&mut app, KeyCode::Char('e'));
+        assert_eq!(app.edit.as_ref().map(|e| e.meeting.id.clone()), Some(first));
+    }
+
+    #[test]
+    fn detail_line_numbers_overlapping_meetings() {
+        let mut app = fresh();
+        app.meetings = vec![meet(&app, 0, "A", 11, 0, 60, true), meet(&app, 0, "B", 11, 0, 30, false)];
+        let l = line_text(&app.detail_line(150));
+        assert!(l.contains("11:00: [1/2] A  Organizer: Org (you)  press e to edit  arrows: switch"), "{l}");
+        press(&mut app, KeyCode::Right);
+        let l = line_text(&app.detail_line(150));
+        assert!(l.contains("[2/2] B  Organizer: Org") && l.ends_with("arrows: switch") && !l.contains("press e"), "{l}");
+        assert!(line_text(&app.detail_line(90)).chars().count() <= 90);
+        app.meetings.truncate(1);
+        let l = line_text(&app.detail_line(150));
+        assert!(!l.contains('[') && !l.contains("switch"));
+    }
+
+    #[test]
+    fn only_mine_dims_the_other_lanes() {
+        let mut app = fresh();
+        app.meetings = vec![meet(&app, 0, "A", 10, 0, 60, true), meet(&app, 0, "B", 10, 30, 60, false)];
+        app.only_mine = true;
+        app.cur = (2, WINDOW.0);
+        let col = app.column(1, app.days[0], 17, 2);
+        assert_eq!(col[6].len(), 3); // lanes stay
+        assert_eq!((col[6][0].st.bg, col[6][2].st.bg, col[6][2].t.trim()), (Some(FILLS[2].0), Some(FILLS[3].0), "busy"));
+    }
+
+    #[test]
+    fn wide_characters_keep_every_row_the_column_width() {
+        let mut app = fresh();
+        let mut ms = vec![];
+        for i in 0..5 { let mut m = meet(&app, 0, &format!("M{i}"), 10, 0, 90, i == 0); m.subject = "会議の準備と日本語のタイトル".into(); m.organizer = "山田太郎さん".into(); ms.push(m); }
+        app.meetings = ms;
+        for k in [1usize, 2, 3, 5] {
+            app.meetings.truncate(k);
+            for (w, n) in [(11usize, 1usize), (11, 3), (17, 1), (17, 2), (17, 4), (31, 2)] {
+                let col = app.column(1, app.days[0], w, n);
+                assert!((0..col.len()).all(|r| rt(&col, r).width() == w), "k={k} w={w} n={n}");
+            }
+        }
+    }
+
+    #[test]
+    fn overlaps_render_at_many_sizes_without_panic() {
+        for (w, h) in [(158, 53), (158, 40), (110, 40)] {
+            let mut app = busy_app("Quarterly roadmap review with everyone");
+            app.meetings = (0..5).map(|i| meet(&app, 0, &format!("Overlap {i}"), 10 + i % 2, 0, 90, i % 2 == 0)).collect();
+            let s = render(&mut app, w, h);
+            assert!(s.contains("Over"), "{w}x{h}");
+            press(&mut app, KeyCode::Right);
+            render(&mut app, w, h);
+        }
     }
 
     #[test]
