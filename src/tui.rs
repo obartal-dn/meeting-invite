@@ -1158,10 +1158,18 @@ impl App {
             let al = act.and_then(|a| placed.iter().find(|p| std::ptr::eq(p.m, a))).map(|p| p.lane);
             // a folded active meeting: only its cluster's `+N` marker takes the cursor
             let marker = act.filter(|_| al.is_none()).and_then(|a| clusters.iter().find(|c| c.folded.iter().any(|f| std::ptr::eq(*f, a))));
+            let in_cursor = |r: usize| { let m = WINDOW.0 + (r / n) as u32 * SLOT; m >= self.cur.1 && m < self.cur.1 + self.length };
+            let last_r = (0..rows.len()).filter(|&r| in_cursor(r)).last();
             for (r, row) in rows.iter_mut().enumerate() {
-                let m = WINDOW.0 + (r / n) as u32 * SLOT;
-                if m < self.cur.1 || m >= self.cur.1 + self.length { continue; }
+                if !in_cursor(r) { continue; }
                 for cell in row.iter_mut() {
+                    // free time ends its selection the same way a block does: the last row is a half-height strip
+                    if n >= 2 && Some(r) == last_r && !cell.strip && cell.st.bg.is_none() && lanes_at[r] == 0 {
+                        cell.t = "\u{2580}".repeat(cell.t.width());
+                        cell.st = Style::new().fg(CURSOR);
+                        cell.strip = true;
+                        continue;
+                    }
                     if al.is_some_and(|a| lanes_at[r] > a && cell.lane != a) { continue; }
                     if lanes_at[r] > 0 && marker.is_some_and(|c| r != c.fold_at * n || cell.lane != c.lanes - 1) { continue; }
                     // the reserved row stays a half-height strip, in the cursor blue
@@ -1812,6 +1820,21 @@ mod tests {
         // same tint, N=1: the shades alternate so the blocks never fuse
         assert_ne!(col[0][0].st.bg, col[1][0].st.bg);
         assert_eq!(col[0][0].st.bg, Some(FILLS[0].0));
+    }
+
+    #[test]
+    fn cursor_over_free_time_ends_in_the_same_half_row_strip() {
+        let mut app = app_with(&[(4, 1, "Alpha", '2')]);
+        app.cur = (0, WINDOW.0);
+        for length in [30u32, 60] {
+            app.length = length;
+            let col = app.column(0, app.days[0], 17, 2);
+            let rows = (length / SLOT) as usize * 2;
+            assert_eq!(col[rows - 1][0].t, "\u{2580}".repeat(17), "length {length}");
+            assert!(col[rows - 1][0].strip && col[rows - 1][0].st.fg == Some(CURSOR) && col[rows - 1][0].st.bg.is_none());
+            assert!((0..rows - 1).all(|r| col[r][0].st.bg == Some(CURSOR)));
+            assert!(!col[rows][0].strip);
+        }
     }
 
     #[test]
