@@ -777,10 +777,11 @@ impl App {
         let w = area.width;
         self.client = area;
         let bar_lines = 3 * bar_bands(w as usize).len() as u16;
-        let [body, bar] = Layout::vertical([Constraint::Min(0), Constraint::Length(bar_lines)]).areas(self.client);
+        let [body, legend, bar] = Layout::vertical([Constraint::Min(0), Constraint::Length(1), Constraint::Length(bar_lines)]).areas(self.client);
         let [left, right] = Layout::horizontal([Constraint::Percentage(35), Constraint::Percentage(65)]).areas(body);
         self.draw_meeting(f, left);
-        self.draw_grid(f, right, bar_lines);
+        self.draw_grid(f, right, bar_lines + 1);
+        f.render_widget(Paragraph::new(self.legend_line()), legend);
         if self.note.is_empty() {
             f.render_widget(Paragraph::new(shortcut_bar(w as usize, &self.bar())), bar);
         } else {
@@ -1043,6 +1044,19 @@ impl App {
         f.render_widget(Paragraph::new(self.detail_line(inner.width as usize)), detail);
     }
 
+    /// Color key above the shortcut bar; the dim entry shows only while `m` hides other people's details.
+    fn legend_line(&self) -> Line<'static> {
+        let dim = Style::new().fg(Color::DarkGray);
+        let mut spans = vec![Span::styled(" ", dim)];
+        let mut entry = |sw: Span<'static>, label: &str| { spans.push(sw); spans.push(Span::styled(format!(" {label}   "), dim)); };
+        entry(Span::styled("\u{25a0}", Style::new().fg(FILLS[0].0)), "busy");
+        entry(Span::styled("\u{25a0}", Style::new().fg(FILLS[1].0)), "mine");
+        entry(Span::styled("\u{25a0}", Style::new().fg(CURSOR)), "selected");
+        entry(Span::styled("\u{25a1}", dim), "free");
+        if self.only_mine { entry(Span::styled("\u{25a0}", Style::new().fg(FILLS[2].0)), "others (dim)"); }
+        Line::from(spans)
+    }
+
     /// First visible slot when only `slots` of them fit: moves just enough to keep the cursor in view.
     fn scroll(&self, slots: usize) -> usize {
         if slots >= SLOTS { self.top.set(0); return 0; }
@@ -1076,7 +1090,7 @@ impl App {
         if self.only_mine { return vec!["busy".into()]; }
         match &b.title {
             Some(t) => wrap_title(t, w, rows),
-            None => vec![if b.tier == 1 { "tentative" } else { "busy" }.into()],
+            None => vec!["busy".into()],
         }
     }
 
@@ -1090,15 +1104,15 @@ impl App {
         l.into_iter().map(|t| cut(&t, w)).collect()
     }
 
-    /// Fill kind of an availability block: None = free, else 0 busy, 1 tentative, 3 dimmed (only mine).
+    /// Fill kind of an availability block: None = free, else 0 busy, 2 dimmed (only mine).
     fn kind(&self, b: &Run) -> Option<usize> {
         if b.tier == 0 { return None; }
-        Some(if self.only_mine { 3 } else if b.tier == 1 { 1 } else { 0 })
+        Some(if self.only_mine { 2 } else { 0 })
     }
 
-    /// Fill kind of a meeting lane: 2 mine, 3 dimmed (only mine), else by the schedule's tier.
-    fn lane_kind(&self, d: NaiveDate, p: &Placed) -> usize {
-        if p.m.mine { 2 } else if self.only_mine { 3 } else if self.tier(d, WINDOW.0 + p.first as u32 * SLOT, (p.end - p.first) as u32 * SLOT) == 1 { 1 } else { 0 }
+    /// Fill kind of a meeting lane: 1 mine, 2 dimmed (only mine), else busy.
+    fn lane_kind(&self, p: &Placed) -> usize {
+        if p.m.mine { 1 } else if self.only_mine { 2 } else { 0 }
     }
 
     /// Every row of a day column (SLOTS * n of them) as cells: padded text and style, cursor slots highlighted.
@@ -1118,7 +1132,7 @@ impl App {
         let mut prev: [Option<(usize, usize, bool)>; 3] = [None; 3]; // per lane: end slot, kind and shade of the block above
         let mut cells: Vec<Vec<Cell>> = vec![vec![]; placed.len()];
         for (first, lane, is_lane, i) in items {
-            let (end, kind) = if is_lane { (placed[i].end, Some(self.lane_kind(d, &placed[i]))) } else { (first + runs[i].len, self.kind(&runs[i])) };
+            let (end, kind) = if is_lane { (placed[i].end, Some(self.lane_kind(&placed[i]))) } else { (first + runs[i].len, self.kind(&runs[i])) };
             let Some(kind) = kind else {
                 rows[first * n] = vec![Cell::new(pad(" free", w), Style::new().fg(Color::Green), 0)];
                 continue;
@@ -1209,7 +1223,7 @@ impl App {
         let day = self.days[self.cur.0];
         let head = format!("Selected {} {}: ", day.format("%a %d"), hhmm(self.cur.1));
         let t = self.tier(day, self.cur.1, self.length) as usize;
-        let tint = Style::new().fg([Color::Green, Color::Yellow, Color::Red][t]);
+        let tint = Style::new().fg([Color::Green, Color::Red, Color::Red][t]);
         if self.loading { return Line::styled(format!("{head}loading availability..."), tint); }
         if let Some(m) = self.meeting_at() {
             let who = if m.organizer.is_empty() { "unknown".to_string() } else { m.organizer.clone() };
@@ -1222,14 +1236,13 @@ impl App {
         if t > 0 && let Some(title) = self.title_at(day, self.cur.1) {
             return Line::styled(format!("{head}{}", cut(title, width.saturating_sub(head.width()))), tint);
         }
-        Line::styled(format!("{head}{}", ["everyone free", "someone tentative/unknown (no details)", "conflict (no details)"][t]), tint)
+        Line::styled(format!("{head}{}", ["everyone free", "busy (no details)", "busy (no details)"][t]), tint)
     }
 }
 
-/// (fill, text) colors per block kind: busy, tentative, mine, dimmed.
-const FILLS: [(Color, Color); 4] = [
+/// (fill, text) colors per block kind: busy, mine, dimmed.
+const FILLS: [(Color, Color); 3] = [
     (Color::Rgb(74, 31, 38), Color::Rgb(255, 176, 176)),
-    (Color::Rgb(74, 64, 24), Color::Rgb(245, 225, 140)),
     (Color::Rgb(18, 74, 80), Color::Rgb(150, 235, 240)),
     (Color::Rgb(38, 42, 50), Color::Rgb(150, 155, 165)),
 ];
@@ -1693,9 +1706,25 @@ mod tests {
 
     #[test]
     fn row_height_and_scroll_thresholds() {
-        // overhead 7 = 4 + a 3-line bar
+        // overhead 7 = 4 + a 3-line bar (callers pass bar + legend)
         assert_eq!([53, 70, 40, 87, 200, 27].map(|h| row_height(h, 3)), [2, 3, 1, 4, 4, 1]);
         assert_eq!((visible_slots(27, 3), visible_slots(26, 3), visible_slots(53, 3), visible_slots(14, 6)), (20, 19, 20, 4));
+    }
+
+    #[test]
+    fn legend_lists_colors_and_only_mine_adds_the_dim_entry() {
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::bare(tx);
+        app.loading = false;
+        let text = |a: &App| line_text(&a.legend_line());
+        let t = text(&app);
+        assert!(t.contains("busy") && t.contains("mine") && t.contains("selected") && t.contains("free") && !t.contains("others"));
+        assert!(!t.contains("tentative"));
+        app.only_mine = true;
+        assert!(text(&app).contains("others (dim)"));
+        assert!(text(&app).width() < 100);
+        let screen = render(&mut app, 100, 30);
+        assert!(screen.contains("others (dim)") && screen.contains("selected"));
     }
 
     #[test]
@@ -1809,8 +1838,8 @@ mod tests {
             let strip = |r: usize, f: Color| col[r].len() == 1 && col[r][0].strip && rt(&col, r).chars().all(|c| c == '\u{2580}') && col[r][0].st.fg == Some(f) && col[r][0].st.bg.is_none();
             assert!(strip(n - 1, FILLS[0].0), "n={n}: last row of Alpha is a strip");
             assert!(strip(2 * n - 1, lighter(FILLS[0].0)), "n={n}: Beta touches nothing below and still has its strip");
-            assert!(strip(5 * n - 1, FILLS[1].0), "n={n}: so does Gamma (two slots, one strip)");
-            assert!(!strip(4 * n - 1, FILLS[1].0));
+            assert!(strip(5 * n - 1, FILLS[0].0), "n={n}: so does Gamma (two slots, one strip)");
+            assert!(!strip(4 * n - 1, FILLS[0].0));
             assert_eq!(rt(&col, 0).trim(), "Alpha");
             assert_eq!(rt(&col, n).trim(), "Beta");
             assert!(rt(&col, 2 * n).contains("free"));
@@ -1867,8 +1896,8 @@ mod tests {
         app.meetings = vec![sync(&app, true)]; // 11:00 = slot 4
         let col = app.column(1, app.days[0], 17, 2);
         assert_eq!(col[0][0].st.bg, Some(FILLS[0].0));
-        assert_eq!(col[4][0].st.bg, Some(FILLS[1].0));
-        assert_eq!(col[8][0].st.bg, Some(FILLS[2].0));
+        assert_eq!(col[4][0].st.bg, Some(FILLS[0].0));
+        assert_eq!(col[8][0].st.bg, Some(FILLS[1].0));
         assert_eq!(col[2][0].st.bg, None); // free: no fill
         // every cell row is exactly the column width, and the cursor is a different fill
         assert!((0..col.len()).all(|r| rt(&col, r).width() == 17));
@@ -1922,10 +1951,10 @@ mod tests {
         assert!(rt(&col, 8).trim().starts_with("Secret"));
         app.only_mine = true;
         let col = app.column(1, day, 17, 2);
-        assert_eq!((rt(&col, 8).trim(), col[8][0].st.bg), ("busy", Some(FILLS[3].0)));
+        assert_eq!((rt(&col, 8).trim(), col[8][0].st.bg), ("busy", Some(FILLS[2].0)));
         app.meetings = vec![sync(&app, true)]; // 11:00 is mine: shown as usual
         let col = app.column(1, day, 17, 2);
-        assert_eq!((rt(&col, 8).trim(), col[8][0].st.bg), ("Sync", Some(FILLS[2].0)));
+        assert_eq!((rt(&col, 8).trim(), col[8][0].st.bg), ("Sync", Some(FILLS[1].0)));
         app.only_mine = false;
         press(&mut app, KeyCode::Char('m'));
         assert!(app.only_mine);
@@ -1996,11 +2025,11 @@ mod tests {
         let col = app.column(1, app.days[0], 17, 2);
         assert_eq!(col[0].len(), 1); // outside the cluster: one full-width lane
         assert_eq!(col[4].iter().map(|c| c.t.trim()).collect::<Vec<_>>(), ["A", "", ""]); // A starts at slot 2, B is not there yet
-        assert_eq!((col[4][2].st.bg, col[4][0].st.bg), (None, Some(FILLS[2].0)));
+        assert_eq!((col[4][2].st.bg, col[4][0].st.bg), (None, Some(FILLS[1].0)));
         assert_eq!(col[6][2].t.trim(), "B"); // B starts at slot 3
         assert!(col[7][0].strip && col[9][2].strip); // each lane's reserved row: A's last row (slot 3), B's last row (slot 4)
         assert!(!col[8][0].strip && col[8][0].st.bg == None); // below A's end the lane is empty
-        assert_eq!(col[8][2].st.bg, Some(FILLS[1].0)); // B continues
+        assert_eq!(col[8][2].st.bg, Some(FILLS[0].0)); // B continues
         assert_eq!(col[10].len(), 1); // the column is a single lane again
         for n in 1..=4 { assert!(app.column(1, app.days[0], 17, n).iter().enumerate().all(|(r, _)| rt(&app.column(1, app.days[0], 17, n), r).width() == 17)); }
     }
@@ -2062,7 +2091,7 @@ mod tests {
         assert_eq!(col[4][4].t.trim(), "+2");
         assert_eq!(col[4][4].st.bg, Some(CURSOR));
         assert!(col[4][..4].iter().all(|c| c.st.bg != Some(CURSOR))); // lanes and gaps keep their look
-        assert_eq!(col[4][0].st.bg, Some(FILLS[1].0));
+        assert_eq!(col[4][0].st.bg, Some(FILLS[0].0));
         assert!(col[5].iter().all(|c| c.st.bg != Some(CURSOR)));
     }
 
@@ -2123,13 +2152,13 @@ mod tests {
         app.cur = (0, 10 * 60 + 30);
         let col = app.column(0, app.days[0], 17, 2); // slot 3 = rows 6, 7; A (default) is active
         assert_eq!(col[6][0].st.bg, Some(CURSOR));
-        assert_eq!(col[6][2].st.bg, Some(FILLS[1].0)); // B keeps its tint
+        assert_eq!(col[6][2].st.bg, Some(FILLS[0].0)); // B keeps its tint
         assert_eq!(col[6][1].st.bg, None); // so does the gap
         assert!(col[7][0].strip && col[7][0].st.fg == Some(CURSOR) && col[7][0].st.bg.is_none()); // the reserved row is a blue half strip
         assert_eq!(col[8][0].st.bg, None);
         press(&mut app, KeyCode::Right);
         let col = app.column(0, app.days[0], 17, 2);
-        assert_eq!((col[6][0].st.bg, col[6][2].st.bg), (Some(FILLS[2].0), Some(CURSOR)));
+        assert_eq!((col[6][0].st.bg, col[6][2].st.bg), (Some(FILLS[1].0), Some(CURSOR)));
         assert!(col[7][2].st.bg == Some(CURSOR) && !col[7][2].strip);
     }
 
@@ -2181,7 +2210,7 @@ mod tests {
         app.cur = (2, WINDOW.0);
         let col = app.column(1, app.days[0], 17, 2);
         assert_eq!(col[6].len(), 3); // lanes stay
-        assert_eq!((col[6][0].st.bg, col[6][2].st.bg, col[6][2].t.trim()), (Some(FILLS[2].0), Some(FILLS[3].0), "busy"));
+        assert_eq!((col[6][0].st.bg, col[6][2].st.bg, col[6][2].t.trim()), (Some(FILLS[1].0), Some(FILLS[2].0), "busy"));
     }
 
     #[test]
@@ -2215,9 +2244,9 @@ mod tests {
     fn detail_line_for_hidden_subjects() {
         let mut app = fresh();
         app.avail = vec![(app.days[0], vec![("a".into(), "2".repeat(SLOTS), vec![String::new(); SLOTS])])];
-        assert!(line_text(&app.detail_line(120)).ends_with("11:00: conflict (no details)"));
+        assert!(line_text(&app.detail_line(120)).ends_with("11:00: busy (no details)"));
         app.avail = vec![(app.days[0], vec![("a".into(), "1".repeat(SLOTS), vec![String::new(); SLOTS])])];
-        assert!(line_text(&app.detail_line(120)).ends_with("someone tentative/unknown (no details)"));
+        assert!(line_text(&app.detail_line(120)).ends_with("busy (no details)"));
         let mut app = fresh();
         let mut m = sync(&app, true);
         m.subject = "A very long meeting title that cannot possibly fit".into();
