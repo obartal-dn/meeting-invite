@@ -53,7 +53,7 @@ The line under the grid describes the cursor: the full meeting title and its org
 
 The shortcut bar below groups keys by topic (COMPOSE, ROOM, MEETING, NAVIGATE, SEND) in fixed columns. On narrower terminals whole topics move to an extra band of three lines. The MEETING column stays empty unless the cursor is on a meeting you organize.
 
-Size limits: at least 100 columns by 14 rows; below that only a "Terminal too small" notice is drawn and only `q` and Ctrl-C act. Terminals wider than 200 columns use a centered 200-column area; extra rows stay blank below the grid.
+Size limits: at least 100 columns by 14 rows; below that only a "Terminal too small" notice is drawn and only `q` and Ctrl-C act. Wider terminals use the full width (day columns grow); extra rows stay blank below the grid.
 
 ### Editing a meeting
 

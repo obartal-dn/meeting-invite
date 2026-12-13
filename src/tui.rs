@@ -21,7 +21,6 @@ const DAYS_SHOWN: usize = 5;
 const SLOTS: usize = ((WINDOW.1 - WINDOW.0) / SLOT) as usize; // 20 half-hour slots
 const MIN_COLS: u16 = 100;
 const MIN_ROWS: u16 = 14;
-const MAX_COLS: u16 = 200;
 
 type DayViews = Vec<(String, String, Vec<String>)>; // (label, availabilityView, title per slot) per schedule
 
@@ -115,7 +114,7 @@ struct App {
     pending: Option<Pending>, // confirm modal: replace the input?
     only_mine: bool, // dim other people's meetings (not persisted)
     small: bool, // the terminal is below the minimum size
-    client: Rect, // the capped, centered area everything is drawn in
+    client: Rect, // the area everything is drawn in (the whole terminal)
     top: std::cell::Cell<usize>, // first visible slot when the grid scrolls
 }
 
@@ -720,8 +719,8 @@ impl App {
         let area = f.area();
         self.small = area.width < MIN_COLS || area.height < MIN_ROWS;
         if self.small { draw_too_small(f, area); return; }
-        let w = area.width.min(MAX_COLS);
-        self.client = Rect { x: area.x + (area.width - w) / 2, width: w, ..area };
+        let w = area.width;
+        self.client = area;
         let bar_lines = 3 * bar_bands(w as usize).len() as u16;
         let [body, bar] = Layout::vertical([Constraint::Min(0), Constraint::Length(bar_lines)]).areas(self.client);
         let [left, right] = Layout::horizontal([Constraint::Percentage(35), Constraint::Percentage(65)]).areas(body);
@@ -1743,10 +1742,10 @@ mod tests {
     }
 
     #[test]
-    fn wide_terminals_are_capped_and_centered() {
+    fn wide_terminals_use_the_full_width() {
         let mut app = fresh();
         render(&mut app, 260, 40);
-        assert_eq!((app.client.x, app.client.width), (30, 200));
+        assert_eq!((app.client.x, app.client.width), (0, 260));
     }
 
     #[test]
