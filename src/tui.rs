@@ -1042,13 +1042,13 @@ impl App {
     }
 
     /// Every row of a day column (SLOTS * n of them): padded text and style, cursor slots highlighted.
-    /// Meetings are filled blocks; with n >= 2 a block followed directly by another ends in a half-height gap strip.
+    /// Meetings are filled blocks; with n >= 2 every block reserves its last row as a thin strip (text rows = total - 1),
+    /// whether or not another block touches below. At n = 1 nothing is reserved and touching blocks alternate shades.
     fn column(&self, c: usize, d: NaiveDate, w: usize, n: usize) -> Vec<(String, Style)> {
         let mut rows = vec![(" ".repeat(w), Style::new()); SLOTS * n];
-        let bl = self.blocks(d);
         let mut prev: Option<(usize, bool)> = None; // kind and shade of the block above
-        let mut gaps = vec![];
-        for (k, b) in bl.iter().enumerate() {
+        let mut strips = vec![];
+        for b in self.blocks(d).iter() {
             let Some(kind) = self.kind(d, b) else {
                 rows[b.first * n] = (pad(&format!(" {}", self.block_text(d, b, w, 1)[0]), w), Style::new().fg(Color::Green));
                 prev = None;
@@ -1059,22 +1059,22 @@ impl App {
             let (bg, fg) = FILLS[kind];
             let bg = if alt { lighter(bg) } else { bg };
             let total = b.len * n;
-            let gap = n >= 2 && bl.get(k + 1).is_some_and(|x| self.kind(d, x).is_some());
-            let text = self.block_text(d, b, w.saturating_sub(1), total - gap as usize);
+            let strip = n >= 2;
+            let text = self.block_text(d, b, w.saturating_sub(1), total - strip as usize);
             for i in 0..total {
-                rows[b.first * n + i] = if gap && i == total - 1 {
-                    gaps.push(b.first * n + i);
+                rows[b.first * n + i] = if strip && i == total - 1 {
+                    strips.push(b.first * n + i);
                     ("\u{2580}".repeat(w), Style::new().fg(bg))
                 } else {
                     (pad(&format!(" {}", text.get(i).map_or("", String::as_str)), w), Style::new().fg(fg).bg(bg))
                 };
             }
         }
-        for (r, (t, st)) in rows.iter_mut().enumerate() {
+        for (r, (_, st)) in rows.iter_mut().enumerate() {
             let m = WINDOW.0 + (r / n) as u32 * SLOT;
             if c == self.cur.0 && m >= self.cur.1 && m < self.cur.1 + self.length {
-                if gaps.contains(&r) { *t = " ".repeat(w); }
-                *st = Style::new().fg(Color::White).bg(CURSOR).add_modifier(Modifier::BOLD);
+                // the reserved row stays a half-height strip, in the cursor blue
+                *st = if strips.contains(&r) { Style::new().fg(CURSOR) } else { Style::new().fg(Color::White).bg(CURSOR).add_modifier(Modifier::BOLD) };
             }
         }
         rows
@@ -1617,16 +1617,18 @@ mod tests {
     }
 
     #[test]
-    fn back_to_back_blocks_get_a_gap_row_from_n2() {
+    fn every_block_reserves_its_last_row_from_n2() {
         let app = app_with(&[(0, 1, "Alpha", '2'), (1, 1, "Beta", '2'), (3, 2, "Gamma", '1')]);
         let day = app.days[0];
         for n in [2usize, 3, 4] {
             let col = app.column(1, day, 17, n);
-            let gap = |r: usize| col[r].0.chars().all(|c| c == '\u{2580}') && col[r].1.fg == Some(FILLS[0].0) && col[r].1.bg.is_none();
-            assert!(gap(n - 1), "n={n}: last row of Alpha is the gap");
+            let strip = |r: usize, f: Color| col[r].0.chars().all(|c| c == '\u{2580}') && col[r].1.fg == Some(f) && col[r].1.bg.is_none();
+            assert!(strip(n - 1, FILLS[0].0), "n={n}: last row of Alpha is a strip");
+            assert!(strip(2 * n - 1, lighter(FILLS[0].0)), "n={n}: Beta touches nothing below and still has its strip");
+            assert!(strip(5 * n - 1, FILLS[1].0), "n={n}: so does Gamma (two slots, one strip)");
+            assert!(!strip(4 * n - 1, FILLS[1].0));
             assert_eq!(col[0].0.trim(), "Alpha");
             assert_eq!(col[n].0.trim(), "Beta");
-            assert!(!gap(2 * n - 1), "n={n}: Beta is followed by free, no gap");
             assert!(col[2 * n].0.contains("free"));
         }
         let col = app.column(1, day, 17, 1);
@@ -1634,6 +1636,30 @@ mod tests {
         // same tint, N=1: the shades alternate so the blocks never fuse
         assert_ne!(col[0].1.bg, col[1].1.bg);
         assert_eq!(col[0].1.bg, Some(FILLS[0].0));
+    }
+
+    #[test]
+    fn text_rows_are_a_function_of_block_height() {
+        // (n, text rows for 30 min, 60 min, 90 min)
+        for (n, want) in [(1usize, [1, 2, 3]), (2, [1, 3, 5]), (3, [2, 5, 8]), (4, [3, 7, 11])] {
+            for (k, slots) in [1usize, 2, 3].into_iter().enumerate() {
+                let app = app_with(&[(0, slots, &"word ".repeat(40), '2')]);
+                let col = app.column(1, app.days[0], 17, n);
+                let text = (0..slots * n).filter(|&r| !col[r].0.contains('\u{2580}') && !col[r].0.trim().is_empty()).count();
+                assert_eq!(text, want[k], "n={n} slots={slots}");
+            }
+        }
+    }
+
+    #[test]
+    fn cursor_over_a_block_paints_the_strip_as_a_blue_half_row() {
+        let mut app = app_with(&[(0, 1, "Alpha", '2'), (1, 1, "Beta", '2')]);
+        app.cur = (0, WINDOW.0);
+        let col = app.column(0, app.days[0], 17, 2);
+        assert_eq!((col[0].1.bg, col[0].1.fg), (Some(CURSOR), Some(Color::White)));
+        assert!(col[1].0.chars().all(|c| c == '\u{2580}') && col[1].1.fg == Some(CURSOR) && col[1].1.bg.is_none());
+        assert_eq!(col[2].1.bg, Some(lighter(FILLS[0].0))); // Beta is outside the cursor
+        assert!(col[3].1.fg == Some(lighter(FILLS[0].0)));
     }
 
     #[test]
