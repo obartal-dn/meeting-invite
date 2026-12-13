@@ -152,7 +152,8 @@ fn fuzzy(q: &str, hay: &str) -> Option<usize> {
 }
 
 impl App {
-    fn new(tx: Sender<Msg>) -> Self {
+    /// The state alone: no background fetches (tests build on this).
+    fn bare(tx: Sender<Msg>) -> Self {
         let from = local_now().0;
         let mut a = App {
             tx, mode: Mode::Normal, people: vec![], me: None, query: String::new(), pick: 0, chosen: vec![],
@@ -160,6 +161,11 @@ impl App {
             days: vec![], avail: vec![], gen_: 0, loading: true, popup: None, sending: false, rooms: vec![], building: crate::config::building(), room_avail: vec![], sel: (0, 0), pinned: None, pick_sel: 0, focus_floor: false, room_tab: false, room_sel: 0, excluded: crate::config::excluded(), draft: vec![], floor: crate::config::floor(), room_on: false, sent: None, meetings: vec![], edit: None, pending: None, only_mine: false, active: None, small: false, client: Rect::default(), top: std::cell::Cell::new(0),
         };
         a.days = workdays(from, DAYS_SHOWN);
+        a
+    }
+
+    fn new(tx: Sender<Msg>) -> Self {
+        let a = Self::bare(tx);
         let t = a.tx.clone();
         thread::spawn(move || { let _ = t.send(Msg::People(graph::all_people())); });
         let t = a.tx.clone();
@@ -517,8 +523,12 @@ impl App {
     fn meeting_at(&self) -> Option<&Meeting> { let (l, i) = self.selected(); l.get(i).copied() }
 
     /// Your meetings on `d` that the grid draws, with their slot span [first, end).
+    /// Not drawn: the meeting being edited (its slot is the form's) and ones the schedule shows as free.
     fn day_meetings(&self, d: NaiveDate) -> Vec<(&Meeting, usize, usize)> {
-        self.meetings.iter().filter_map(|m| span(m, d).map(|(f, e)| (m, f, e))).collect()
+        let editing = self.edit.as_ref().map(|e| e.meeting.id.as_str());
+        self.meetings.iter().filter(|m| Some(m.id.as_str()) != editing)
+            .filter_map(|m| span(m, d).map(|(f, e)| (m, f, e)))
+            .filter(|&(_, f, e)| (f..e).any(|s| self.tier(d, WINDOW.0 + s as u32 * SLOT, SLOT) > 0)).collect()
     }
 
     /// Lanes that fit a day column: the terminal's current grid width.
@@ -660,7 +670,11 @@ impl App {
         let ids: Vec<String> = self.lane_list(self.days[self.cur.0], self.cur.1).iter().map(|m| m.id.clone()).collect();
         self.active = match code {
             KeyCode::Right if self.cur.0 != old => ids.first().cloned(),
-            KeyCode::Left if self.cur.0 != old => ids.last().cloned(),
+            KeyCode::Left if self.cur.0 != old => { // rightmost visible lane, not a folded meeting
+                let d = self.days[self.cur.0];
+                let (placed, _) = lay_out(self.day_meetings(d), self.lane_cap());
+                ids.iter().rfind(|i| placed.iter().any(|p| p.m.id == **i)).or(ids.last()).cloned()
+            }
             _ => self.active.take().filter(|a| ids.contains(a)),
         };
         if shift != 0 {
@@ -1140,12 +1154,16 @@ impl App {
         }
         if c == self.cur.0 {
             // the selection is the active meeting's lane slice (the whole row where there are no lanes)
-            let al = self.meeting_at().and_then(|a| placed.iter().find(|p| std::ptr::eq(p.m, a))).map(|p| p.lane);
+            let act = self.meeting_at();
+            let al = act.and_then(|a| placed.iter().find(|p| std::ptr::eq(p.m, a))).map(|p| p.lane);
+            // a folded active meeting: only its cluster's `+N` marker takes the cursor
+            let marker = act.filter(|_| al.is_none()).and_then(|a| clusters.iter().find(|c| c.folded.iter().any(|f| std::ptr::eq(*f, a))));
             for (r, row) in rows.iter_mut().enumerate() {
                 let m = WINDOW.0 + (r / n) as u32 * SLOT;
                 if m < self.cur.1 || m >= self.cur.1 + self.length { continue; }
                 for cell in row.iter_mut() {
                     if al.is_some_and(|a| lanes_at[r] > a && cell.lane != a) { continue; }
+                    if lanes_at[r] > 0 && marker.is_some_and(|c| r != c.fold_at * n || cell.lane != c.lanes - 1) { continue; }
                     // the reserved row stays a half-height strip, in the cursor blue
                     cell.st = if cell.strip { Style::new().fg(CURSOR) } else { Style::new().fg(Color::White).bg(CURSOR).add_modifier(Modifier::BOLD) };
                 }
@@ -1277,9 +1295,9 @@ fn lay_out(mut ms: Vec<(&Meeting, usize, usize)>, cap: usize) -> (Vec<Placed<'_>
     for (m, f, e) in ms {
         if cls.last().is_none_or(|c| f >= c.end) { cls.push(Cluster { first: f, end: e, lanes: 1, folded: vec![], fold_at: f }); }
         let ci = cls.len() - 1;
-        cls[ci].end = cls[ci].end.max(e);
         match lane_end.iter().position(|&x| x <= f) {
-            Some(l) => { lane_end[l] = e; cls[ci].lanes = cls[ci].lanes.max(l + 1); placed.push(Placed { m, first: f, end: e, lane: l, cl: ci }); }
+            // the cluster ends with its placed meetings: a folded one running longer leaves its remainder to the plain busy block
+            Some(l) => { lane_end[l] = e; cls[ci].end = cls[ci].end.max(e); cls[ci].lanes = cls[ci].lanes.max(l + 1); placed.push(Placed { m, first: f, end: e, lane: l, cl: ci }); }
             None => { if cls[ci].folded.is_empty() { cls[ci].fold_at = f; } cls[ci].folded.push(m); }
         }
     }
@@ -1484,9 +1502,9 @@ mod tests {
     fn room_modal_lists_buildings_and_floors() {
         let room = |b: &str, f: i64| Room { id: format!("{b}{f}"), name: format!("{b}-{f}"), email: format!("{b}{f}@x"), seats: 6, building: Some(b.into()), floor: Some(f) };
         let (tx, _rx) = mpsc::channel();
-        let mut app = App::new(tx);
+        let mut app = App::bare(tx);
         app.rooms = vec![room("RAANANA", 9), room("RAANANA", 10), room("TLV", 21)];
-        app.excluded.clear(); // App::new reads the real config
+        app.excluded.clear(); // App::bare reads the real config
         app.open_setup();
         app.key_room(KeyCode::Down); // building TLV
         assert_eq!(app.floor_opts(app.buildings().get(app.sel.0)), vec![None, Some(21)]);
@@ -1511,7 +1529,7 @@ mod tests {
     fn choose_room_lists_busy_last_and_pins_free() {
         let room = |n: &str, seats: u32| Room { id: n.into(), name: n.into(), email: format!("{n}@x"), seats, building: Some("B".into()), floor: Some(9) };
         let (tx, _rx) = mpsc::channel();
-        let mut app = App::new(tx);
+        let mut app = App::bare(tx);
         app.rooms = vec![room("small", 2), room("mid", 4), room("big", 8)];
         app.building = Some("B".into());
         app.room_on = true;
@@ -1538,9 +1556,9 @@ mod tests {
 
     fn fresh() -> App {
         let (tx, _rx) = mpsc::channel();
-        let mut app = App::new(tx);
+        let mut app = App::bare(tx);
         (app.building, app.floor) = (None, None);
-        app.excluded.clear(); // App::new reads the real config
+        app.excluded.clear(); // App::bare reads the real config
         app.loading = false;
         app.cur = (0, 11 * 60);
         app.client = Rect::new(0, 0, 158, 53); // lane navigation needs the grid width
@@ -1975,6 +1993,64 @@ mod tests {
         assert_eq!(col[4][0].t.trim(), "M0");
         let (l, i) = { app.cur = (0, 10 * 60); let (l, i) = app.selected(); (l.iter().map(|m| m.id.clone()).collect::<Vec<_>>(), i) };
         assert_eq!((l, i), (["M0", "M1", "M2", "M3", "M4"].map(String::from).to_vec(), 0)); // folded ones are still selectable, last
+    }
+
+    fn busy_day(app: &mut App, tier: char, titles: &[(usize, usize, &str)]) {
+        let mut t = vec![String::new(); SLOTS];
+        for &(f, e, n) in titles { for x in &mut t[f..e] { *x = n.into(); } }
+        app.avail = vec![(app.days[0], vec![("you".into(), tier.to_string().repeat(SLOTS), t)])];
+    }
+
+    #[test]
+    fn folded_busy_time_beyond_the_lanes_draws_as_busy() {
+        let mut app = fresh();
+        app.meetings = vec![meet(&app, 0, "M0", 10, 0, 60, false), meet(&app, 0, "M1", 10, 0, 60, false), meet(&app, 0, "M2", 10, 0, 60, false), meet(&app, 0, "LONG", 10, 30, 150, false)];
+        busy_day(&mut app, '2', &[(4, 8, "LONG")]);
+        let col = app.column(1, app.days[0], 17, 2); // 11:00-13:00 = rows 8..16
+        assert!(col[8..15].iter().all(|r| r.len() == 1 && r[0].st.bg == Some(lighter(FILLS[0].0))));
+        assert!(rt(&col, 8).contains("LONG"));
+        // one lane only (narrow column): the overlap folds, its tail is still busy
+        app.meetings = vec![meet(&app, 0, "A", 10, 0, 60, false), meet(&app, 0, "B", 10, 30, 90, false)];
+        let col = app.column(1, app.days[0], 10, 2);
+        assert!(col[8..11].iter().all(|r| r[0].st.bg == Some(lighter(FILLS[0].0))));
+    }
+
+    #[test]
+    fn free_and_edited_meetings_are_not_drawn_as_lanes() {
+        let mut app = fresh();
+        app.meetings = vec![meet(&app, 0, "A", 10, 0, 60, true), meet(&app, 0, "B", 10, 30, 60, false)];
+        assert_eq!(app.day_meetings(app.days[0]).len(), 2);
+        busy_day(&mut app, '0', &[]);
+        assert!(app.day_meetings(app.days[0]).is_empty()); // shown free
+        busy_day(&mut app, '2', &[]);
+        let snap = app.snap();
+        app.edit = Some(Edit { meeting: app.meetings[0].clone(), snap });
+        let ids: Vec<&str> = app.day_meetings(app.days[0]).iter().map(|(m, ..)| m.id.as_str()).collect();
+        assert_eq!(ids, ["B"]); // the edited one is the form's slot
+    }
+
+    #[test]
+    fn folded_active_meeting_highlights_only_the_marker() {
+        let mut app = fresh();
+        app.meetings = (0..5).map(|i| meet(&app, 0, &format!("M{i}"), 10, 0, 60, false)).collect();
+        app.cur = (0, 10 * 60);
+        app.active = Some("M4".into());
+        let col = app.column(0, app.days[0], 17, 2);
+        assert_eq!(col[4][4].t.trim(), "+2");
+        assert_eq!(col[4][4].st.bg, Some(CURSOR));
+        assert!(col[4][..4].iter().all(|c| c.st.bg != Some(CURSOR))); // lanes and gaps keep their look
+        assert_eq!(col[4][0].st.bg, Some(FILLS[1].0));
+        assert!(col[5].iter().all(|c| c.st.bg != Some(CURSOR)));
+    }
+
+    #[test]
+    fn left_from_the_next_day_lands_on_a_visible_lane() {
+        let mut app = fresh();
+        let cap = app.lane_cap();
+        app.meetings = (0..6).map(|i| meet(&app, 0, &format!("M{i}"), 10, 0, 60, false)).collect();
+        app.cur = (1, 10 * 60);
+        press(&mut app, KeyCode::Left);
+        assert_eq!((app.cur.0, app.active.clone()), (0, Some(format!("M{}", cap - 1))));
     }
 
     #[test]
