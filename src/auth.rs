@@ -51,7 +51,7 @@ fn legacy_files() -> Vec<PathBuf> {
 // Windows (Credential Manager) and Linux (Secret Service) use the keyring crate.
 #[cfg(target_os = "macos")]
 fn kc_get() -> Option<String> {
-    let o = std::process::Command::new("security").args(["find-generic-password", "-a", "refresh_token", "-s", "meetings-manager", "-w"]).output().ok()?;
+    let o = std::process::Command::new("security").args(["find-generic-password", "-a", "refresh_token", "-s", "meetings-manager-login", "-w"]).output().ok()?;
     o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
@@ -59,7 +59,7 @@ fn kc_get() -> Option<String> {
 fn kc_set(rt: &str) -> bool {
     // ponytail: the token is briefly visible in argv to the same user; same trade-off as keychain-secret.sh
     std::process::Command::new("security")
-        .args(["add-generic-password", "-U", "-a", "refresh_token", "-s", "meetings-manager", "-T", "/usr/bin/security", "-w", rt])
+        .args(["add-generic-password", "-U", "-a", "refresh_token", "-s", "meetings-manager-login", "-T", "/usr/bin/security", "-w", rt])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
@@ -68,12 +68,12 @@ fn kc_set(rt: &str) -> bool {
 
 #[cfg(not(target_os = "macos"))]
 fn kc_get() -> Option<String> {
-    keyring::Entry::new("meetings-manager", "refresh_token").ok()?.get_password().ok()
+    keyring::Entry::new("meetings-manager-login", "refresh_token").ok()?.get_password().ok()
 }
 
 #[cfg(not(target_os = "macos"))]
 fn kc_set(rt: &str) -> bool {
-    keyring::Entry::new("meetings-manager", "refresh_token").and_then(|e| e.set_password(rt)).is_ok()
+    keyring::Entry::new("meetings-manager-login", "refresh_token").and_then(|e| e.set_password(rt)).is_ok()
 }
 
 // MCP mode: a tool call must fail fast instead of waiting on a device-code login nobody can see.
