@@ -1,13 +1,11 @@
 // Auth against Entra: refresh-token grant with a device-code fallback, no MSAL.
-// Own cache file (rust-auth.json); the first run adopts the refresh token from the
-// old Node/MSAL cache (token-cache.json), so nobody has to log in again.
+// The refresh token is stored in the OS keychain; the first run adopts it from the legacy
+// token files (rust-auth.json, token-cache.json) and deletes them.
 use base64::Engine;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::HashMap;
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn env_or(k: &str, d: &str) -> String {
@@ -41,41 +39,43 @@ fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64
 }
 
-fn dir() -> PathBuf {
-    let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
-    let (new, old) = (home.join(".cache/meetings-manager"), home.join(".cache/meeting-invite"));
-    // ponytail: pre-rename installs keep using the old dir so nobody is logged out; drop once everyone has upgraded
-    if !new.exists() && old.exists() { old } else { new }
+// Legacy token files (current and pre-rename cache dirs). Read once to migrate, then deleted.
+fn legacy_files() -> Vec<PathBuf> {
+    let home = PathBuf::from(std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default());
+    [".cache/meetings-manager", ".cache/meeting-invite"].iter().flat_map(|d| ["rust-auth.json", "token-cache.json"].map(|f| home.join(d).join(f))).collect()
+}
+
+fn entry() -> Result<keyring::Entry, keyring::Error> {
+    keyring::Entry::new("meetings-manager", "refresh_token")
 }
 
 // MCP mode: a tool call must fail fast instead of waiting on a device-code login nobody can see.
 pub static NON_INTERACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-#[derive(Default)]
-struct Store {
-    refresh_token: Option<String>,
-    access: HashMap<String, (String, i64)>, // scope set -> (token, expires_at)
+// The refresh token lives in the OS keychain (macOS Keychain, Windows Credential Manager,
+// Secret Service). Access tokens are short-lived and only cached in memory.
+fn access_cache() -> &'static Mutex<HashMap<String, (String, i64)>> {
+    static C: OnceLock<Mutex<HashMap<String, (String, i64)>>> = OnceLock::new();
+    C.get_or_init(Default::default)
 }
 
-impl Store {
-    fn load() -> Store {
-        let read = |f: &str| std::fs::read_to_string(dir().join(f)).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok());
-        if let Some(v) = read("rust-auth.json") {
-            let access = v["access"].as_object().into_iter().flatten().filter_map(|(k, a)| Some((k.clone(), (a["token"].as_str()?.to_string(), a["exp"].as_i64()?)))).collect();
-            return Store { refresh_token: v["refresh_token"].as_str().map(String::from), access };
-        }
-        let msal = read("token-cache.json");
-        let rt = msal.as_ref().and_then(|m| m["RefreshToken"].as_object()?.values().next()?["secret"].as_str().map(String::from));
-        Store { refresh_token: rt, access: HashMap::new() }
+fn load_refresh_token() -> Option<String> {
+    if let Some(rt) = entry().ok().and_then(|e| e.get_password().ok()) {
+        return Some(rt);
     }
+    // Migration: adopt the token from a legacy file (ours, or the old Node/MSAL cache).
+    legacy_files().iter().find_map(|f| {
+        let v = serde_json::from_str::<Value>(&std::fs::read_to_string(f).ok()?).ok()?;
+        let rt = v["refresh_token"].as_str().or_else(|| v["RefreshToken"].as_object()?.values().next()?["secret"].as_str());
+        rt.map(String::from)
+    })
+}
 
-    fn save(&self) {
-        let access: serde_json::Map<String, Value> = self.access.iter().map(|(k, (t, e))| (k.clone(), json!({"token": t, "exp": e}))).collect();
-        let body = json!({"refresh_token": self.refresh_token, "access": access}).to_string();
-        let _ = std::fs::create_dir_all(dir());
-        if let Ok(mut f) = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(dir().join("rust-auth.json")) {
-            let _ = f.write_all(body.as_bytes());
-        }
+fn save_refresh_token(rt: &str) {
+    if entry().and_then(|e| e.set_password(rt)).is_ok() {
+        legacy_files().iter().for_each(|f| drop(std::fs::remove_file(f)));
+    } else {
+        eprintln!("warning: could not save the login to the OS keychain; you will be asked to log in again next time");
     }
 }
 
@@ -123,13 +123,13 @@ pub struct Acquired {
 /// `force` skips the access-token cache (the `login` command wants the granted scopes).
 pub fn acquire(scopes: &[&str], force: bool) -> Result<Acquired, String> {
     let key = scopes.join(" ");
-    let mut store = Store::load();
-    if !force && let Some((t, exp)) = store.access.get(&key) && *exp > now() + 120 {
+    if !force && let Some((t, exp)) = access_cache().lock().unwrap().get(&key) && *exp > now() + 120 {
         return Ok(Acquired { token: t.clone(), scope: key, username: None });
     }
+    let refresh_token = load_refresh_token();
     let scope = format!("{key} offline_access openid profile");
     let mut resp = None;
-    if let Some(rt) = &store.refresh_token {
+    if let Some(rt) = &refresh_token {
         let (st, t) = post_form(&format!("{}/token", authority()), &[("grant_type", "refresh_token"), ("client_id", &client_id()), ("refresh_token", rt), ("scope", &scope)])?;
         if st == 200 {
             resp = Some(t);
@@ -140,11 +140,10 @@ pub fn acquire(scopes: &[&str], force: bool) -> Result<Acquired, String> {
         None => device_login(&scope)?,
     };
     let token = t["access_token"].as_str().ok_or("Failed to acquire access token")?.to_string();
-    if let Some(rt) = t["refresh_token"].as_str() {
-        store.refresh_token = Some(rt.into());
+    if let Some(rt) = t["refresh_token"].as_str().or(refresh_token.as_deref()) {
+        save_refresh_token(rt);
     }
-    store.access.insert(key, (token.clone(), now() + t["expires_in"].as_i64().unwrap_or(3000)));
-    store.save();
+    access_cache().lock().unwrap().insert(key, (token.clone(), now() + t["expires_in"].as_i64().unwrap_or(3000)));
     let username = t["id_token"].as_str().and_then(|j| {
         let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(j.split('.').nth(1)?).ok()?;
         serde_json::from_slice::<Value>(&claims).ok()?["preferred_username"].as_str().map(String::from)

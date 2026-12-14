@@ -19,7 +19,7 @@ ln -s "$PWD/bin/meetings-manager" ~/bin/meetings-manager   # or anywhere on your
 meetings-manager login                         # one-time sign-in (device code)
 ```
 
-The token is cached in `~/.cache/meetings-manager/`.
+The login is stored in the OS keychain (macOS Keychain, Windows Credential Manager, or Secret Service on Linux).
 
 ## TUI
 
