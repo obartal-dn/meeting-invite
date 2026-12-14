@@ -57,13 +57,15 @@ fn kc_get() -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn kc_set(rt: &str) -> bool {
+    // -T only on create: re-passing it on an existing item rewrites its ACL, which needs the
+    // keychain password (and fails on a managed login keychain) even though the value updates.
     // ponytail: the token is briefly visible in argv to the same user; same trade-off as keychain-secret.sh
-    std::process::Command::new("security")
-        .args(["add-generic-password", "-U", "-a", "refresh_token", "-s", "meetings-manager-login", "-T", "/usr/bin/security", "-w", rt])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    let mut c = std::process::Command::new("security");
+    c.args(["add-generic-password", "-U", "-a", "refresh_token", "-s", "meetings-manager-login"]);
+    if kc_get().is_none() {
+        c.args(["-T", "/usr/bin/security"]);
+    }
+    c.args(["-w", rt]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success())
 }
 
 #[cfg(not(target_os = "macos"))]
