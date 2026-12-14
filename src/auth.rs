@@ -45,8 +45,35 @@ fn legacy_files() -> Vec<PathBuf> {
     [".cache/meetings-manager", ".cache/meeting-invite"].iter().flat_map(|d| ["rust-auth.json", "token-cache.json"].map(|f| home.join(d).join(f))).collect()
 }
 
-fn entry() -> Result<keyring::Entry, keyring::Error> {
-    keyring::Entry::new("meetings-manager", "refresh_token")
+// Refresh-token storage. macOS goes through /usr/bin/security with that tool whitelisted on
+// the item (-T), so reads never raise a keychain password prompt no matter which build of
+// this binary runs (a keyring-crate item is tied to the exact binary that wrote it).
+// Windows (Credential Manager) and Linux (Secret Service) use the keyring crate.
+#[cfg(target_os = "macos")]
+fn kc_get() -> Option<String> {
+    let o = std::process::Command::new("security").args(["find-generic-password", "-a", "refresh_token", "-s", "meetings-manager", "-w"]).output().ok()?;
+    o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn kc_set(rt: &str) -> bool {
+    // ponytail: the token is briefly visible in argv to the same user; same trade-off as keychain-secret.sh
+    std::process::Command::new("security")
+        .args(["add-generic-password", "-U", "-a", "refresh_token", "-s", "meetings-manager", "-T", "/usr/bin/security", "-w", rt])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn kc_get() -> Option<String> {
+    keyring::Entry::new("meetings-manager", "refresh_token").ok()?.get_password().ok()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn kc_set(rt: &str) -> bool {
+    keyring::Entry::new("meetings-manager", "refresh_token").and_then(|e| e.set_password(rt)).is_ok()
 }
 
 // MCP mode: a tool call must fail fast instead of waiting on a device-code login nobody can see.
@@ -60,7 +87,7 @@ fn access_cache() -> &'static Mutex<HashMap<String, (String, i64)>> {
 }
 
 fn load_refresh_token() -> Option<String> {
-    if let Some(rt) = entry().ok().and_then(|e| e.get_password().ok()) {
+    if let Some(rt) = kc_get() {
         return Some(rt);
     }
     // Migration: adopt the token from a legacy file (ours, or the old Node/MSAL cache).
@@ -72,7 +99,7 @@ fn load_refresh_token() -> Option<String> {
 }
 
 fn save_refresh_token(rt: &str) {
-    if entry().and_then(|e| e.set_password(rt)).is_ok() {
+    if kc_set(rt) {
         legacy_files().iter().for_each(|f| drop(std::fs::remove_file(f)));
     } else {
         eprintln!("warning: could not save the login to the OS keychain; you will be asked to log in again next time");
