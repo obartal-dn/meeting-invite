@@ -624,3 +624,13 @@ fn free_slots(attendees: &str, duration: &str, from: Option<String>, days: usize
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    /// clap's own consistency check: flag names, conflicts and requirements refer to real arguments.
+    #[test]
+    fn cli_definition_is_valid() {
+        use clap::CommandFactory;
+        super::Cli::command().debug_assert();
+    }
+}

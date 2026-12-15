@@ -1,13 +1,21 @@
 # meetings-manager
 
-## Releasing
+Outlook / Microsoft 365 calendar tool in Rust: a TUI, one-shot CLI commands and an MCP server over the same Microsoft Graph layer.
 
-Colleagues install through brew (`vitalybe/tap/meetings-manager`), which builds from a tagged tarball. Code on `main` is not visible to them until a release is cut.
+## How to contribute
 
-Every time a commit or merge lands on `main` that changes `src/`, `Cargo.toml` or `Cargo.lock`, release it automatically, without asking:
+[CONTRIBUTING.md](CONTRIBUTING.md) is the source of truth for making a change: what to read, the steps to choose from (understand, plan, build, test, check live, check by hand, document) and when each pays off, the invariants every change keeps (never email people while testing, sending tools warn and dry-run, the MCP server never prompts, privacy, per-call scopes, current-state docs, honest reports), the QA levels (`./qa.sh`), commits and PRs, and releasing. Read it before changing anything. [ARCHITECTURE.md](ARCHITECTURE.md) is the map of the code.
 
-1. Pick the next version: patch for fixes and small changes, minor for new commands or features.
-2. Run `./release.sh X.Y.Z` from a clean `main`. It bumps `Cargo.toml`, tags `vX.Y.Z`, pushes, and updates the formula (url and sha256) in `vitalybe/homebrew-tap`.
-3. Report the new version.
+## Build, test, run
 
-Docs-only changes (README, CLAUDE.md) do not need a release.
+- Build and install into `bin/`: `./build.sh`.
+- QA: `./qa.sh` (quick: build, unit, cli, clippy) or `./qa.sh full` (adds the live checks on your calendar, read-only and dry runs); levels and when to run each in [CONTRIBUTING.md](CONTRIBUTING.md) "QA".
+- Release: `./release.sh X.Y.Z`, when and how in [CONTRIBUTING.md](CONTRIBUTING.md) "Releasing".
+- Commands, TUI keys and MCP tools: [README.md](README.md).
+
+## Docs
+
+- [CONTRIBUTING.md](CONTRIBUTING.md) - how a change is made: steps, invariants, QA, commits and PRs, releasing (the source of truth).
+- [ARCHITECTURE.md](ARCHITECTURE.md) - map of the code: front ends, modules, data flow, Graph scopes, storage, distribution, tests.
+- [README.md](README.md) - install, TUI, commands, configuration, MCP server.
+- [plugins/meetings-manager/skills/meetings-manager/SKILL.md](plugins/meetings-manager/skills/meetings-manager/SKILL.md) - how an agent uses the MCP tools.

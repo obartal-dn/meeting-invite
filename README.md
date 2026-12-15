@@ -119,3 +119,7 @@ Room buildings and floors come from Graph. Where the tenant leaves them unset, `
 `meetings-manager mcp` runs an MCP server over stdio (logs go to stderr). Example client config: `{"command": "meetings-manager", "args": ["mcp"]}`.
 
 Tools: `resolve_person`, `availability`, `free_slots`, `schedule_meeting` (with `room` / `room_id`), `list_meetings`, `find_rooms`, `update_meeting`. `schedule_meeting` sends real invitations when attendees are given, and `update_meeting` emails the update to the attendees (use `dry_run` to preview either). `list_meetings` returns the ids `update_meeting` takes. The server never starts a login: if you are not signed in, tools return an error asking you to run `meetings-manager login` in a terminal first. Ambiguous names return an error listing the candidates.
+
+## Contributing
+
+How to make a change, the QA levels (`./qa.sh`) and how to release: [CONTRIBUTING.md](CONTRIBUTING.md). The map of the code: [ARCHITECTURE.md](ARCHITECTURE.md).

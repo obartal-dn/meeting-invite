@@ -1,0 +1,10 @@
+# clippy warnings on main, one '<file> | <message>' per warning (line numbers left out so edits elsewhere don't churn it).
+# ./qa.sh clippy fails only on a warning not listed here. Fixing one: delete its line in the same change.
+# ./qa.sh clippy --update-baseline rewrites this file from a run; never add a line to hide a warning your change causes.
+src/graph.rs | very complex type used. Consider factoring parts into `type` definitions
+src/graph.rs | very complex type used. Consider factoring parts into `type` definitions
+src/main.rs | unnecessary use of `clone` to create a slice from a reference: help: try: `std::slice::from_ref(&email)`
+src/tui.rs | called `Iterator::last` on a `DoubleEndedIterator`; this will needlessly iterate the entire iterator
+src/tui.rs | large size difference between variants: the entire enum is at least 232 bytes
+src/tui.rs | redundant closure: help: replace the closure with the function itself: `blank`
+src/tui.rs | the loop variable `i` is used to index `cov`
