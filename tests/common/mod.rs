@@ -1,5 +1,6 @@
 // Shared helpers for the integration tests: run the built binary, and talk MCP to `meetings-manager mcp` over stdio.
 #![allow(dead_code)] // each test file uses a different part
+pub mod herdr;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Output, Stdio};

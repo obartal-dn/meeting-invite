@@ -9,7 +9,7 @@ Outlook / Microsoft 365 calendar tool in Rust: a TUI, one-shot CLI commands and 
 ## Build, test, run
 
 - Build and install into `bin/`: `./build.sh`.
-- QA: `./qa.sh` (quick: build, unit, cli, clippy) or `./qa.sh full` (adds the live checks on your calendar, read-only and dry runs); levels and when to run each in [CONTRIBUTING.md](CONTRIBUTING.md) "QA".
+- QA: `./qa.sh` (quick: build, unit, cli, clippy) or `./qa.sh full` (adds the live checks and the TUI tests in herdr, on your calendar, read-only and dry runs); levels and when to run each in [CONTRIBUTING.md](CONTRIBUTING.md) "QA".
 - Release: `./release.sh X.Y.Z`, when and how in [CONTRIBUTING.md](CONTRIBUTING.md) "Releasing".
 - Commands, TUI keys and MCP tools: [README.md](README.md).
 

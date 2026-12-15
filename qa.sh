@@ -2,9 +2,10 @@
 # QA: ./qa.sh [levels or presets] [--update-baseline]
 # Runs the QA levels in CONTRIBUTING.md "QA" and prints a markdown report to paste into the PR
 # (also saved to target/qa/<UTC time>.md). Exits 1 if any level fails.
-#   levels:  build unit cli clippy live
-#   presets: quick (default) = build unit cli clippy; full = quick + live
-# live reads your real calendar (meetings-manager login first) and only makes read-only calls and dry runs.
+#   levels:  build unit cli clippy live tui
+#   presets: quick (default) = build unit cli clippy; full = quick + live + tui
+# live and tui read your real calendar (meetings-manager login first): read-only calls and dry runs only.
+# tui drives the TUI in a private headless herdr session (brew install herdr); it is skipped without herdr.
 set -uo pipefail
 cd "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -12,11 +13,11 @@ levels=() update=0
 for a in "$@"; do
   case "$a" in
     quick) levels+=(build unit cli clippy) ;;
-    full) levels+=(build unit cli clippy live) ;;
-    build|unit|cli|clippy|live) levels+=("$a") ;;
+    full) levels+=(build unit cli clippy live tui) ;;
+    build|unit|cli|clippy|live|tui) levels+=("$a") ;;
     --update-baseline) update=1 ;;
-    -h|--help) sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-    *) echo "unknown level '$a' (build unit cli clippy live quick full)" >&2; exit 2 ;;
+    -h|--help) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown level '$a' (build unit cli clippy live tui quick full)" >&2; exit 2 ;;
   esac
 done
 [[ ${#levels[@]} -eq 0 ]] && levels=(build unit cli clippy)
@@ -83,12 +84,20 @@ for level in "${levels[@]}"; do
       run live cargo test --release --test live -- --ignored --test-threads=1 --nocapture
       note="$(counts "$log/live.txt")"
       skips="$(grep -c '^skip:' "$log/live.txt")"; [[ "$skips" -gt 0 ]] && note="$note, $skips skipped for missing data" ;;
+    tui)
+      if ! command -v herdr >/dev/null 2>&1; then
+        echo 3 >"$log/tui.rc"; echo 0 >"$log/tui.secs"; : >"$log/tui.txt"; note="herdr is not installed (brew install herdr): not run"
+      else
+        run tui cargo test --release --test tui -- --ignored --test-threads=1
+        note="$(counts "$log/tui.txt"), herdr $(herdr --version | cut -d' ' -f2)"
+      fi ;;
   esac
   rc=$(cat "$log/$level.rc")
-  status=$([[ $rc -eq 0 ]] && echo pass || echo FAIL)
-  [[ $rc -ne 0 ]] && failed=1
+  # 3 = skipped: shown in the report, not a failure
+  status=$([[ $rc -eq 0 ]] && echo pass || { [[ $rc -eq 3 ]] && echo skip || echo FAIL; })
+  [[ $rc -ne 0 && $rc -ne 3 ]] && failed=1
   rows+=("| \`$level\` | $status | $(cat "$log/$level.secs") s | $note |")
-  if [[ $rc -ne 0 ]]; then
+  if [[ $rc -ne 0 && $rc -ne 3 ]]; then
     details+=("### \`$level\` failed" "" '```' "$(grep -A1 -E 'panicked|^error|^warning|^New|^Fixed' "$log/$level.txt" | grep -v -E '^--$|RUST_BACKTRACE|^error: test failed' | head -40)" '```' "")
   elif [[ "$level" == live ]] && grep -q '^skip:' "$log/live.txt"; then
     details+=("### \`live\` skips" "" '```' "$(grep '^skip:' "$log/live.txt")" '```' "")

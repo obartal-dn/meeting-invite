@@ -52,7 +52,7 @@ When: the change sends something different to Graph, reads new Graph data, or de
 
 ### Check by hand
 
-When: the change shows in the TUI. No automated level drives the TUI; its unit tests cover layout and key logic only. Run `meetings-manager` in a terminal of at least 100 x 14 and walk through the change.
+When: the change shows in the TUI in a way `./qa.sh tui` does not cover. The `tui` level drives the real TUI in a terminal (its frame, the subject and length fields, the only-mine toggle, the cursor, the too-small notice, quitting); add a test there for what the change does. What it cannot reach goes by hand: anything that needs a specific meeting under the cursor (edit mode `e` / `E`), the people picker's suggestions, the room modal (`P` writes the saved room setup), sending, and how it looks in a real terminal and font. Run `meetings-manager` in a terminal of at least 100 x 14 and walk through the change.
 
 ### Document
 
@@ -60,7 +60,7 @@ When: always, for behaviour. Update the README section the change makes wrong, t
 
 ## Invariants
 
-- **Never email people while developing or testing.** `schedule_meeting` / `schedule` and `update_meeting` / `update` send real invitations and updates the moment they run. Use dry runs; in live tests use `Mcp::call_safe`, which refuses a sending tool without `dry_run: true`. A real send only on a meeting with no attendees but you, as in "Check live".
+- **Never email people while developing or testing.** `schedule_meeting` / `schedule` and `update_meeting` / `update` send real invitations and updates the moment they run, and so does `S` in the TUI. Use dry runs; in live tests use `Mcp::call_safe`, which refuses a sending tool without `dry_run: true`; in TUI tests use the herdr `Pane` helper, which refuses `S`. A real send only on a meeting with no attendees but you, as in "Check live".
 - **Sending tools say so.** An MCP tool that emails people starts its warning with `WARNING`, offers an optional `dry_run`, and its dry run returns what would be sent (`tests/mcp.rs` checks the first two).
 - **The MCP server never prompts.** stdout is the protocol: nothing else may print there. It never starts a login (`auth::NON_INTERACTIVE`); it returns an error that says to run `meetings-manager login`.
 - **Privacy.** Never print, log or commit a token. Calendar content (subjects, attendee addresses, meeting ids, bodies) from a real account does not go into committed files, test fixtures or PR text; tests read it at run time and assert on shape. Synthetic data in unit tests uses made-up names and `@x`-style addresses.
@@ -79,15 +79,16 @@ When: always, for behaviour. Update the README section the change makes wrong, t
 | `cli` | every `tests/*.rs` except `live`: the binary's CLI, the MCP contract over stdio, the docs checks | 3 s | Rust |
 | `clippy` | `cargo clippy`, compared with `tests/clippy-baseline.txt` | 5 s | Rust with clippy |
 | `live` | `tests/live.rs` (`#[ignore]` tests), one at a time: read-only calls and dry runs on your calendar | 15 s | `meetings-manager login`; a room building for the room test |
+| `tui` | `tests/tui.rs` (`#[ignore]` tests), one at a time: the real TUI in a private headless [herdr](https://herdr.dev) session per test, keys in, screen text out; it loads your calendar read-only | 25 s | `brew install herdr`, `meetings-manager login`. Without herdr the level reports `skip` |
 
-Presets: `quick` (the default) = `build unit cli clippy`; `full` = `quick` + `live`.
+Presets: `quick` (the default) = `build unit cli clippy`; `full` = `quick` + `live` + `tui`.
 
 Which level to run is a choice by what the change touches:
 - docs only: `cli` (it includes the docs checks);
 - `slots.rs`, `event_json`, recurrence, parsing: `unit` while working;
 - CLI flags or MCP tools and parameters: `cli`;
 - anything that changes a Graph request or reads new Graph data: `live`;
-- `tui.rs`: `unit`, plus "Check by hand";
+- `tui.rs`: `unit` while working, `tui` before the PR, plus "Check by hand" for what `tui` cannot reach;
 - a PR: `full`, unless the change is docs only or you cannot sign in (then say so in the PR).
 
 Live tests skip, with a `skip:` note in the report, when the calendar lacks what they need (no meeting you organize in the next two weeks, no room building). A skip is not a pass for the behaviour it would have checked; say so in the PR when it matters.
@@ -100,7 +101,8 @@ Adding tests:
 - MCP: `tests/mcp.rs`, through `common::Mcp` (`tools()`, `call()`); offline cases only: tools/list, argument errors that the tool rejects before Graph.
 - Docs: `tests/docs.rs`.
 - Live: `tests/live.rs`, `#[ignore = "live: ..."]`, through `Mcp::call_safe`; take the data from your calendar at run time, skip with `eprintln!("skip: ...")` when it is missing, and assert on shape, never on a real name or subject.
-- A new `tests/<area>.rs` file is picked up by the `cli` level automatically.
+- TUI: `tests/tui.rs`, `#[ignore = "tui: ..."]`, through `common::herdr`: `Herdr::start()` (a private session, stopped and deleted on drop), `pane()`, `start_tui()`, `keys(&[..])` (logical keys: `esc`, `enter`, `right`, `+`), `text(..)`, `expect` / `expect_gone` / `wait_for` on the screen. Assert on the TUI's own frame (titles, labels, the shortcut bar, the shape of the cursor line), never on meeting content: the screen shows the real calendar. A failed expectation saves the screen under `target/qa/` instead of printing it; don't paste that file anywhere. A headless pane is 120 x 40; `split_right()` makes a narrower one. Never control the user's own herdr session.
+- A new `tests/<area>.rs` file is picked up by the `cli` level automatically (only its tests that are not `#[ignore]`).
 
 There is no CI: QA runs on a developer machine, by the author of the change, at the levels the change needs, and the PR carries the report.
 
@@ -109,7 +111,7 @@ There is no CI: QA runs on a developer machine, by the author of the change, at 
 - No retry on Graph `429 ApplicationThrottled`; parallel callers on one mailbox fail.
 - Cancelling a meeting, and removing a Teams link, are not supported (CLI, MCP or TUI).
 - A room is checked free on the first occurrence of a new series only, and on the given occurrence's date when a series moves.
-- The TUI has no automated end-to-end test.
+- The TUI tests cannot reach edit mode, the people picker, the room modal or sending (see "Check by hand"), and the TUI has no offline mode, so they need a signed-in account.
 
 ## Commits and pull requests
 

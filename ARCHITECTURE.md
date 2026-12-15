@@ -74,7 +74,9 @@ Colleagues install with Homebrew (`vitalybe/tap/meetings-manager`), which builds
 | `tests/mcp.rs` | The MCP contract over stdio: the tool set, parameter descriptions, required parameters, the WARNING and `dry_run` on sending tools, argument errors as tool errors | nothing (tools/list needs no login) |
 | `tests/docs.rs` | README names every command and tool, this file names every module, links resolve, house style | nothing |
 | `tests/live.rs` | Read-only Graph calls and dry runs on the real account (`#[ignore]`, run by `./qa.sh live`) | `meetings-manager login` |
+| `tests/tui.rs` | The real TUI in a terminal: frame, fields, toggles, cursor, too-small notice, quit (`#[ignore]`, run by `./qa.sh tui`) | herdr, `meetings-manager login` |
 | `tests/common/mod.rs` | Helpers: run the binary, an MCP client, `call_safe` (refuses a sending tool without `dry_run`) | - |
+| `tests/common/herdr.rs` | A private headless herdr session per test, a pane running the built binary, keys and text in (refusing `S`), screen text out, foreground process | herdr |
 | `tests/clippy-baseline.txt` | The clippy warnings that already exist, so `./qa.sh clippy` fails only on new ones | - |
 
-There are no Graph fakes: logic that needs Graph is covered by the live level, and logic that does not is kept in pure functions (`event_json`, `find_slots`, `slot_window`) so unit tests can reach it.
+There are no Graph fakes: logic that needs Graph is covered by the live and TUI levels, and logic that does not is kept in pure functions (`event_json`, `find_slots`, `slot_window`) so unit tests can reach it.
