@@ -59,7 +59,56 @@ struct ScheduleArgs {
     /// Do not attach a Teams meeting link (one is added by default)
     #[arg(long)]
     no_teams: bool,
+    /// Book a free meeting room in your saved building (set it with P in the TUI): preferred floor first, then the smallest that fits. A series is checked on its first occurrence only
+    #[arg(long)]
+    room: bool,
+    /// Book this specific room (an id from `rooms`); fails if it is busy
+    #[arg(long, conflicts_with = "room")]
+    room_id: Option<String>,
     /// Resolve everything and print what would be created, without creating or inviting
+    #[arg(long)]
+    dry_run: bool,
+    /// Print the result as JSON
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct UpdateArgs {
+    /// Meeting id (from list_meetings / the TUI). An occurrence id changes that one date only
+    #[arg(long)]
+    id: String,
+    /// Change the whole series the occurrence belongs to (only the time of day of --start-time is used)
+    #[arg(long)]
+    series: bool,
+    /// New subject
+    #[arg(long)]
+    title: Option<String>,
+    /// New start time, YYYY-MM-DD HH:MM (the length stays unless --duration is given)
+    #[arg(long)]
+    start_time: Option<String>,
+    /// New duration, minutes or HH:MM
+    #[arg(long)]
+    duration: Option<String>,
+    /// Replace the attendee list: comma-separated emails or names
+    #[arg(long)]
+    attendees: Option<String>,
+    /// Replace the description (plain text; the Teams join text in the old one is dropped, the Teams link stays)
+    #[arg(long)]
+    body: Option<String>,
+    /// Add a Teams link (removing one is not supported)
+    #[arg(long)]
+    teams: bool,
+    /// Book a free room in your saved building (replaces the current room)
+    #[arg(long)]
+    room: bool,
+    /// Book this specific room (an id from `rooms`; replaces the current room)
+    #[arg(long, conflicts_with = "room")]
+    room_id: Option<String>,
+    /// Remove the room
+    #[arg(long, conflicts_with_all = ["room", "room_id"])]
+    no_room: bool,
+    /// Report what would change, without updating or emailing anyone
     #[arg(long)]
     dry_run: bool,
     /// Print the result as JSON
@@ -144,7 +193,24 @@ enum Cmd {
         #[arg(long)]
         no_open: bool,
     },
-    /// Run an MCP server over stdio (tools: resolve_person, availability, free_slots, schedule_meeting, list_meetings)
+    /// Change a meeting you organize (time, people, subject, description, Teams, room). Graph emails the update to the attendees (use --dry-run to preview).
+    Update(UpdateArgs),
+    /// List the rooms in your saved building that fit, best first, and whether each is free
+    Rooms {
+        /// Start time, format: YYYY-MM-DD HH:MM
+        #[arg(long)]
+        start_time: String,
+        /// Duration, minutes or HH:MM
+        #[arg(long, default_value = "30")]
+        duration: String,
+        /// People the room must seat, you included
+        #[arg(long, default_value_t = 2)]
+        seats: u32,
+        /// Print the rooms as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run an MCP server over stdio (tools: resolve_person, availability, free_slots, schedule_meeting, list_meetings, find_rooms, update_meeting)
     Mcp,
     /// Acquire a token for an explicit scope set. Use it to find which scope trips admin consent: start with the never-gated pair, then add one.
     Login {
@@ -186,6 +252,20 @@ fn run(c: Cmd) -> Result<(), String> {
         }
         Cmd::FreeSlots { attendees, duration, from, days, window, top, json } => free_slots(&attendees, &duration, from, days, &window, top, json),
         Cmd::Compose { title, start_time, duration, attendees, location, body, no_open } => compose(&title, &start_time, &duration, attendees, location, body, no_open),
+        Cmd::Update(a) => update(a),
+        Cmd::Rooms { start_time, duration, seats, json } => {
+            let v = rooms_json(&start_time, &duration, seats)?;
+            if json {
+                println!("{v}");
+                return Ok(());
+            }
+            println!("Rooms in {} for {seats}, {} - {} ({}):", v["building"].as_str().unwrap_or_default(), v["start"].as_str().unwrap_or_default().replace('T', " "), v["end"].as_str().unwrap_or_default().replace('T', " "), tz_name());
+            for r in v["rooms"].as_array().into_iter().flatten() {
+                let floor = r["floor"].as_i64().map(|f| format!("floor {f}")).unwrap_or("floor ?".into());
+                println!("  {} {:<28} {:>3} seats  {floor:<9}  {}", if r["free"] == true { "free" } else { "busy" }, r["name"].as_str().unwrap_or_default(), r["seats"], r["id"].as_str().unwrap_or_default());
+            }
+            Ok(())
+        }
         Cmd::Mcp => mcp::run(),
         Cmd::Login { scopes } => {
             let req: Vec<&str> = scopes.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
@@ -253,17 +333,146 @@ fn create_from_args(a: &ScheduleArgs) -> Result<(NewEvent, serde_json::Value), S
         }),
         None => None,
     };
-    let ev = NewEvent { title: a.title.clone(), start, end, attendees: to, location: a.location.clone(), body, recurrence, teams: !a.no_teams, room: None, keep_people: false, teams_off: false };
+    let mut ev = NewEvent { title: a.title.clone(), start, end, attendees: to, location: a.location.clone(), body, recurrence, teams: !a.no_teams, room: None, keep_people: false, teams_off: false };
+    // picked here, also on a dry run, so the preview names the room that will be booked
+    if a.room || a.room_id.is_some() {
+        ev.room = Some(book_room(ev.attendees.len() as u32 + 1, a.room_id.as_deref(), start, end, None)?);
+    }
     let r = if a.dry_run { serde_json::Value::Null } else { graph::create_event(&ev)? };
     Ok((ev, r))
+}
+
+/// The building saved by the TUI's room setup.
+fn saved_building() -> Result<String, String> {
+    config::building().ok_or_else(|| "No building is set for rooms: run `meetings-manager`, press P to choose the building and floor, then retry.".into())
+}
+
+/// A room for [start, end): `id` if it is free, else the best free one in the saved building
+/// (preferred floor first, then the smallest that seats `seats`, minus the excluded rooms).
+fn book_room(seats: u32, id: Option<&str>, start: chrono::NaiveDateTime, end: chrono::NaiveDateTime, own: Option<&graph::Own>) -> Result<graph::Room, String> {
+    match id {
+        Some(id) => graph::check_room(id, start, end, own),
+        None => graph::pick_room(&saved_building()?, seats, config::floor(), &config::excluded(), start, end, own),
+    }
+}
+
+fn room_json(r: &graph::Room) -> serde_json::Value {
+    serde_json::json!({"id": r.id, "name": r.name, "email": r.email, "seats": r.seats, "floor": r.floor})
+}
+
+/// The fitting rooms of the saved building for a slot, best first, each marked free or busy.
+fn rooms_json(start: &str, duration: &str, seats: u32) -> Result<serde_json::Value, String> {
+    let start = parse_datetime(start)?;
+    let end = add_minutes(start, parse_duration(duration)?);
+    let building = saved_building()?;
+    let mut rooms = graph::fitting(graph::all_rooms()?, &building, seats, &config::excluded());
+    graph::by_preference(&mut rooms, config::floor());
+    let free = graph::free_for(&rooms.iter().map(|r| r.email.clone()).collect::<Vec<_>>(), start, end, None)?;
+    let list: Vec<_> = rooms.iter().zip(free).map(|(r, f)| { let mut v = room_json(r); v["free"] = f.into(); v }).collect();
+    Ok(serde_json::json!({"building": building, "preferred_floor": config::floor(), "seats": seats, "start": iso(start), "end": iso(end), "timezone": tz_name(), "rooms": list}))
 }
 
 fn schedule_json(ev: &NewEvent, r: &serde_json::Value, dry_run: bool) -> serde_json::Value {
     serde_json::json!({
         "created": !dry_run, "title": ev.title, "start": iso(ev.start), "end": iso(ev.end), "timezone": tz_name(),
-        "teams": ev.teams, "attendees": ev.attendees, "location": ev.location, "body": ev.body, "repeat": ev.recurrence.as_ref().map(|r| r.describe()),
+        "teams": ev.teams, "attendees": ev.attendees, "location": ev.location, "room": ev.room.as_ref().map(room_json), "body": ev.body,
+        "repeat": ev.recurrence.as_ref().map(|r| r.describe()),
         "web_link": r["webLink"], "teams_url": r["onlineMeeting"]["joinUrl"], "id": r["id"],
     })
+}
+
+/// Load the meeting, apply the args and (unless dry_run) PATCH it; Graph emails the update at once.
+/// Returns the event as sent, the meeting as it was, the list of changes, and Graph's reply.
+fn update_from_args(a: &UpdateArgs) -> Result<(NewEvent, graph::Meeting, Vec<String>, serde_json::Value), String> {
+    let mut m = graph::meeting(&a.id)?;
+    let me = graph::my_email()?;
+    // rooms are checked on the date asked about: the occurrence's own (a series master's start is its first-ever day)
+    let (occ_day, own) = (m.start.date(), m.own(&me));
+    if a.series && !m.series {
+        let master = m.master.clone().ok_or("that meeting is not part of a series")?;
+        m = graph::meeting(&master)?;
+    }
+    if !m.mine { return Err(format!("Only the organizer can change this meeting (organized by {}).", m.organizer)); }
+    let start = match a.start_time.as_deref().map(parse_datetime).transpose()? {
+        // a series keeps its days: only the time of day moves (the master's start is the first occurrence)
+        Some(t) if m.series => m.start.date().and_time(t.time()),
+        Some(t) => t,
+        None => m.start,
+    };
+    let length = match &a.duration { Some(d) => parse_duration(d)?, None => (m.end - m.start).num_minutes() as u32 };
+    let end = add_minutes(start, length);
+    let check_day = if m.series { occ_day } else { start.date() };
+    let (check_start, check_end) = (check_day.and_time(start.time()), check_day.and_time(start.time()) + (end - start));
+    let attendees = match &a.attendees { Some(l) => resolve_all(l)?, None => m.attendees.iter().map(|c| c.email.clone()).collect() };
+    let mut ev = NewEvent {
+        title: a.title.clone().unwrap_or_else(|| m.subject.clone()), start, end, attendees, location: None, room: None,
+        body: a.body.clone(), recurrence: None, teams: a.teams && !m.teams, teams_off: false, keep_people: false,
+    };
+    let moved = (start, end) != (m.start, m.end);
+    let mut changes = vec![];
+    if ev.title != m.subject { changes.push(format!("subject: {} -> {}", m.subject, ev.title)); }
+    if moved && m.series {
+        changes.push(format!("time of every occurrence: {}-{} -> {}-{}", m.start.format("%H:%M"), m.end.format("%H:%M"), start.format("%H:%M"), end.format("%H:%M")));
+    } else if moved {
+        changes.push(format!("time: {} -> {}", span(m.start, m.end), span(start, end)));
+    }
+    if a.attendees.is_some() {
+        let was: Vec<String> = m.attendees.iter().map(|c| c.email.to_lowercase()).collect();
+        let now: Vec<String> = ev.attendees.iter().map(|e| e.to_lowercase()).collect();
+        let added: Vec<_> = now.iter().filter(|e| !was.contains(e)).cloned().collect();
+        let removed: Vec<_> = was.iter().filter(|e| !now.contains(e)).cloned().collect();
+        if !added.is_empty() { changes.push(format!("added: {}", added.join(", "))); }
+        if !removed.is_empty() { changes.push(format!("removed: {}", removed.join(", "))); }
+    }
+    if ev.body.is_some() { changes.push("description replaced".into()); }
+    if ev.teams { changes.push("Teams link added".into()); }
+    let room_name = |r: &Option<(String, String)>| r.as_ref().map_or("none".to_string(), |r| r.1.clone());
+    if a.room || a.room_id.is_some() {
+        let r = book_room(ev.attendees.len() as u32 + 1, a.room_id.as_deref(), check_start, check_end, Some(&own))?;
+        if m.room.as_ref().is_none_or(|(e, _)| !e.eq_ignore_ascii_case(&r.email)) { changes.push(format!("room: {} -> {}", room_name(&m.room), r.name)); }
+        ev.room = Some(r);
+    } else if a.no_room {
+        if m.room.is_some() {
+            changes.push(format!("room removed: {}", room_name(&m.room)));
+            ev.location = Some(String::new());
+        }
+    } else if let Some((email, name)) = &m.room {
+        // the booked room moves with the meeting, so it has to be free at the new time
+        if moved && !graph::free_for(std::slice::from_ref(email), check_start, check_end, Some(&own))?[0] {
+            return Err(format!("{name} is busy at the new time: pass room to book another free room, or no_room to drop it."));
+        }
+        ev.room = Some(graph::Room { id: String::new(), name: name.clone(), email: email.clone(), seats: 0, building: None, floor: None });
+    }
+    if changes.is_empty() { return Err("Nothing to change: the meeting already looks like that.".into()); }
+    // untouched people and room: leave the attendee list alone (keeps optional attendees as they are)
+    ev.keep_people = a.attendees.is_none() && !a.room && a.room_id.is_none() && !(a.no_room && m.room.is_some());
+    let r = if a.dry_run { serde_json::Value::Null } else { graph::update_event(&m.id, &ev)? };
+    Ok((ev, m, changes, r))
+}
+
+fn span(a: chrono::NaiveDateTime, b: chrono::NaiveDateTime) -> String {
+    format!("{} {}-{}", a.format("%a %Y-%m-%d"), a.format("%H:%M"), b.format("%H:%M"))
+}
+
+fn update_json(ev: &NewEvent, m: &graph::Meeting, changes: &[String], r: &serde_json::Value, dry_run: bool) -> serde_json::Value {
+    serde_json::json!({
+        "updated": !dry_run, "id": m.id, "series": m.series, "title": ev.title, "changes": changes,
+        "was": {"start": iso(m.start), "end": iso(m.end)}, "start": iso(ev.start), "end": iso(ev.end), "timezone": tz_name(),
+        "attendees": ev.attendees, "room": ev.room.as_ref().map(|r| serde_json::json!({"name": r.name, "email": r.email})),
+        "web_link": r["webLink"],
+    })
+}
+
+fn update(a: UpdateArgs) -> Result<(), String> {
+    let (ev, m, changes, r) = update_from_args(&a)?;
+    if a.json {
+        println!("{}", update_json(&ev, &m, &changes, &r, a.dry_run));
+        return Ok(());
+    }
+    println!("{} {}: {}", if a.dry_run { "Would update" } else { "Updated" }, if m.series { "series" } else { "meeting" }, ev.title);
+    changes.iter().for_each(|c| println!("  {c}"));
+    if !a.dry_run && !ev.attendees.is_empty() { println!("  (update emailed to {})", ev.attendees.join(", ")); }
+    Ok(())
 }
 
 fn schedule(a: ScheduleArgs) -> Result<(), String> {
@@ -282,6 +491,7 @@ fn schedule(a: ScheduleArgs) -> Result<(), String> {
     println!("  Start:   {} ({})", ev.start.format("%Y-%m-%d %H:%M"), tz_name());
     println!("  End:     {} ({})", ev.end.format("%Y-%m-%d %H:%M"), tz_name());
     if let Some(r) = repeat { println!("  Repeat:  {r}"); }
+    if let Some(room) = &ev.room { println!("  Room:    {} ({} seats{})", room.name, room.seats, room.floor.map(|f| format!(", floor {f}")).unwrap_or_default()); }
     if ev.teams {
         println!("  Teams:   {}", r["onlineMeeting"]["joinUrl"].as_str().unwrap_or(if a.dry_run { "(will be attached)" } else { "(none returned)" }));
     }

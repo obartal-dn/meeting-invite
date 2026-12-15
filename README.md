@@ -81,11 +81,25 @@ meetings-manager free-slots --attendees alice,bob --duration 30 --days 5 --top 3
 meetings-manager schedule --title "Sync" --start-time "2026-12-08 10:00" --duration 30 \
   --attendees alice,bob --dry-run
 
+# ...and book a free room in your saved building (or a specific one with --room-id)
+meetings-manager schedule --title "Sync" --start-time "2026-12-08 10:00" --duration 30 \
+  --attendees alice,bob --room --dry-run
+
+# rooms in your saved building that fit, best first, free or busy for the slot
+meetings-manager rooms --start-time "2026-12-08 10:00" --duration 30 --seats 3
+
+# change a meeting you organize: move it, change people, subject, description or room (Graph emails the update)
+meetings-manager update --id <meeting-id> --start-time "2026-12-09 14:00" --room --dry-run
+
 # open a prefilled Outlook Web draft instead (nothing is sent until you click Send)
 meetings-manager compose --title "Sync" --start-time "2026-12-08 10:00" --attendees alice
 ```
 
-`schedule` also takes `--location`, `--body` / `--body-file`, `--repeat daily|weekly|biweekly|monthly` with `--count` or `--until` (without either, the series ends 6 months minus a day out, since Outlook rejects longer ones), `--no-teams`, and `--json`. Run `meetings-manager <command> --help` for all options.
+`schedule` also takes `--room` / `--room-id`, `--location`, `--body` / `--body-file`, `--repeat daily|weekly|biweekly|monthly` with `--count` or `--until` (without either, the series ends 6 months minus a day out, since Outlook rejects longer ones), `--no-teams`, and `--json`. Run `meetings-manager <command> --help` for all options.
+
+Rooms come from the building, preferred floor and exclusions saved in the TUI room setup (`P`); `--room` picks the free room on the preferred floor first, then the smallest that fits. For a series only the first occurrence is checked.
+
+`update` takes the id of a meeting you organize. An occurrence id changes that date only; `--series` changes the whole series (only the time of day of `--start-time` is used). `--attendees` replaces the list. A booked room moves with the meeting, so it has to be free at the new time; `--room`, `--room-id` or `--no-room` replace or drop it. `--teams` adds a Teams link (removing one is not supported). Cancelling is not supported.
 
 Names are fuzzy-matched. If one matches several people, the command exits with code 2 and lists them; retry with an email.
 
@@ -104,4 +118,4 @@ Room buildings and floors come from Graph. Where the tenant leaves them unset, `
 
 `meetings-manager mcp` runs an MCP server over stdio (logs go to stderr). Example client config: `{"command": "meetings-manager", "args": ["mcp"]}`.
 
-Tools: `resolve_person`, `availability`, `free_slots`, `schedule_meeting`, `list_meetings`. `schedule_meeting` sends real invitations when attendees are given (use `dry_run` to preview). The server never starts a login: if you are not signed in, tools return an error asking you to run `meetings-manager login` in a terminal first. Ambiguous names return an error listing the candidates.
+Tools: `resolve_person`, `availability`, `free_slots`, `schedule_meeting` (with `room` / `room_id`), `list_meetings`, `find_rooms`, `update_meeting`. `schedule_meeting` sends real invitations when attendees are given, and `update_meeting` emails the update to the attendees (use `dry_run` to preview either). `list_meetings` returns the ids `update_meeting` takes. The server never starts a login: if you are not signed in, tools return an error asking you to run `meetings-manager login` in a terminal first. Ambiguous names return an error listing the candidates.

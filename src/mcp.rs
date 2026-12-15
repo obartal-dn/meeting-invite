@@ -2,7 +2,7 @@
 // Tools wrap the same logic as the CLI and never start an interactive login (see auth::NON_INTERACTIVE).
 use crate::graph;
 use crate::slots::*;
-use crate::{ScheduleArgs, availability_entry, create_from_args, find_free_slots, schedule_json};
+use crate::{ScheduleArgs, UpdateArgs, availability_entry, create_from_args, find_free_slots, rooms_json, schedule_json, update_from_args, update_json};
 use rmcp::{ServerHandler, ServiceExt, handler::server::{router::tool::ToolRouter, wrapper::Parameters}, model::{ServerCapabilities, ServerConfig}, tool, tool_handler, tool_router, transport::stdio};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -62,7 +62,49 @@ struct ScheduleMeetingArgs {
     until: Option<String>,
     /// Do not attach a Teams meeting link (one is added by default)
     no_teams: Option<bool>,
+    /// Book a free meeting room in the user's saved building: preferred floor first, then the smallest that fits (default false). A series is checked on its first occurrence only
+    room: Option<bool>,
+    /// Book this specific room (an id from find_rooms); fails if it is busy
+    room_id: Option<String>,
     /// Resolve everything and report what would be created, without creating or inviting (default false)
+    dry_run: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct FindRoomsArgs {
+    /// Start time, YYYY-MM-DD HH:MM (local)
+    start_time: String,
+    /// Duration, minutes or HH:MM (default 30)
+    duration: Option<String>,
+    /// People the room must seat, the user included (default 2)
+    seats: Option<u32>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct UpdateMeetingArgs {
+    /// Meeting id from list_meetings. An occurrence id changes that one date only
+    id: String,
+    /// Change the whole series the occurrence belongs to; only the time of day of start_time is used (default false)
+    series: Option<bool>,
+    /// New subject
+    title: Option<String>,
+    /// New start time, YYYY-MM-DD HH:MM (local); the length stays unless duration is given
+    start_time: Option<String>,
+    /// New duration, minutes or HH:MM
+    duration: Option<String>,
+    /// Replace the attendee list: comma-separated emails or names (pass the full new list)
+    attendees: Option<String>,
+    /// Replace the description (plain text; the Teams join text in the old one is dropped, the Teams link stays)
+    body: Option<String>,
+    /// Add a Teams link (default false; removing one is not supported)
+    teams: Option<bool>,
+    /// Book a free room in the saved building, replacing the current one (default false)
+    room: Option<bool>,
+    /// Book this specific room (an id from find_rooms), replacing the current one
+    room_id: Option<String>,
+    /// Remove the room (default false)
+    no_room: Option<bool>,
+    /// Report what would change, without updating or emailing anyone (default false)
     dry_run: Option<bool>,
 }
 
@@ -119,10 +161,32 @@ impl Server {
             let dry_run = a.dry_run.unwrap_or(false);
             let args = ScheduleArgs {
                 title: a.title, start_time: a.start_time, duration: a.duration, attendees: a.attendees, location: a.location, body: a.body, body_file: None,
-                repeat: a.repeat, count: a.count, until: a.until, no_teams: a.no_teams.unwrap_or(false), dry_run, json: true,
+                repeat: a.repeat, count: a.count, until: a.until, no_teams: a.no_teams.unwrap_or(false), room: a.room.unwrap_or(false), room_id: a.room_id, dry_run, json: true,
             };
+            if args.room && args.room_id.is_some() { return Err("pass room or room_id, not both".into()); }
             let (ev, r) = create_from_args(&args)?;
             Ok(schedule_json(&ev, &r, dry_run))
+        })
+        .await
+    }
+
+    #[tool(description = "List the meeting rooms in the user's saved building (set in the TUI room setup) that seat `seats`, best first (preferred floor, then smallest), each with free=true/false for the slot. Use an id as room_id in schedule_meeting or update_meeting.")]
+    async fn find_rooms(&self, Parameters(a): Parameters<FindRoomsArgs>) -> Result<String, String> {
+        blocking(move || rooms_json(&a.start_time, a.duration.as_deref().unwrap_or("30"), a.seats.unwrap_or(2))).await
+    }
+
+    #[tool(description = "Change a meeting the user organizes: time, length, subject, attendees, description, Teams, room. WARNING: Microsoft Graph emails the update to every attendee immediately; confirm with the user first, or pass dry_run=true to preview. Returns the list of changes. A booked room moves with the meeting and must be free at the new time. Cancelling is not supported.")]
+    async fn update_meeting(&self, Parameters(a): Parameters<UpdateMeetingArgs>) -> Result<String, String> {
+        blocking(move || {
+            let dry_run = a.dry_run.unwrap_or(false);
+            let args = UpdateArgs {
+                id: a.id, series: a.series.unwrap_or(false), title: a.title, start_time: a.start_time, duration: a.duration, attendees: a.attendees, body: a.body,
+                teams: a.teams.unwrap_or(false), room: a.room.unwrap_or(false), room_id: a.room_id, no_room: a.no_room.unwrap_or(false), dry_run, json: true,
+            };
+            if args.room && args.room_id.is_some() { return Err("pass room or room_id, not both".into()); }
+            if args.no_room && (args.room || args.room_id.is_some()) { return Err("no_room cannot be combined with room or room_id".into()); }
+            let (ev, m, changes, r) = update_from_args(&args)?;
+            Ok(update_json(&ev, &m, &changes, &r, dry_run))
         })
         .await
     }

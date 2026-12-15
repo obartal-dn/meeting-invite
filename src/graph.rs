@@ -424,8 +424,23 @@ pub fn by_preference(rooms: &mut [Room], floor: Option<i64>) {
 /// A specific room by id, if it is free for [start, end) (not counting the edited meeting's own booking).
 pub fn check_room(id: &str, start: chrono::NaiveDateTime, end: chrono::NaiveDateTime, own: Option<&Own>) -> Result<Room, String> {
     let room = all_rooms()?.into_iter().find(|r| r.id == id).ok_or("the chosen room no longer exists")?;
-    let sched = get_schedule(&[room.email.clone()], &crate::slots::iso(start), &crate::slots::iso(end))?;
-    if view_of(&sched["value"][0], start, own).iter().all(|&c| c == '0') { Ok(room) } else { Err(format!("{} is busy at that time", room.name)) }
+    if free_for(std::slice::from_ref(&room.email), start, end, own)?[0] { Ok(room) } else { Err(format!("{} is busy at that time", room.name)) }
+}
+
+/// [start, end) widened to whole SLOTs: getSchedule rejects a window shorter than its slot (a 25-minute meeting).
+fn slot_window(start: chrono::NaiveDateTime, end: chrono::NaiveDateTime) -> (chrono::NaiveDateTime, chrono::NaiveDateTime) {
+    let slot = crate::slots::SLOT as i64;
+    let down = |t: chrono::NaiveDateTime| t.date().and_hms_opt(0, 0, 0).unwrap() + chrono::Duration::minutes((t - t.date().and_hms_opt(0, 0, 0).unwrap()).num_minutes().div_euclid(slot) * slot);
+    let (a, b) = (down(start), down(end));
+    (a, if b < end { b + chrono::Duration::minutes(slot) } else { b })
+}
+
+/// For each schedule (a room or person email): free in every SLOT that [start, end) touches, not counting `own`'s booking.
+pub fn free_for(emails: &[String], start: chrono::NaiveDateTime, end: chrono::NaiveDateTime, own: Option<&Own>) -> Result<Vec<bool>, String> {
+    if emails.is_empty() { return Ok(vec![]); }
+    let (a, b) = slot_window(start, end);
+    let sched = get_schedule(emails, &crate::slots::iso(a), &crate::slots::iso(b))?;
+    Ok((0..emails.len()).map(|i| view_of(&sched["value"][i], a, own).iter().all(|&c| c == '0')).collect())
 }
 
 /// The free fitting room for [start, end): preferred floor first (a preference, not a filter), then smallest.
@@ -433,10 +448,8 @@ pub fn pick_room(building: &str, seats: u32, floor: Option<i64>, excluded: &[Str
     let mut rooms = fitting(all_rooms()?, building, seats, excluded);
     if rooms.is_empty() { return Err(format!("no room in {building} seats {seats}")); }
     by_preference(&mut rooms, floor);
-    let sched = get_schedule(&rooms.iter().map(|r| r.email.clone()).collect::<Vec<_>>(), &crate::slots::iso(start), &crate::slots::iso(end))?;
-    rooms.into_iter().enumerate()
-        .find(|(i, _)| view_of(&sched["value"][*i], start, own).iter().all(|&c| c == '0'))
-        .map(|(_, r)| r).ok_or_else(|| "no room is free at that time".into())
+    let free = free_for(&rooms.iter().map(|r| r.email.clone()).collect::<Vec<_>>(), start, end, own)?;
+    rooms.into_iter().zip(free).find(|(_, f)| *f).map(|(r, _)| r).ok_or_else(|| "no room is free at that time".into())
 }
 
 /// Per day: the "any of these rooms" view (a slot is free ('0') if some room is, else busy ('2')) and each room's own view.
@@ -598,6 +611,21 @@ mod tests {
         assert!(event_json(&ev, false)["attendees"].is_null());
     }
 
+    /// update_meeting moving a meeting that has a room: people and room untouched, so no attendee list goes out
+    /// (the room stays booked as a resource), but the location still names the room.
+    #[test]
+    fn moved_meeting_keeps_its_room() {
+        let room = Room { id: String::new(), name: "Rotem (F9-4P)".into(), email: "rotem@x".into(), seats: 0, building: None, floor: None };
+        let mut ev = event(Some(room));
+        ev.keep_people = true;
+        ev.start = at(16, 0);
+        ev.end = at(16, 30);
+        let j = event_json(&ev, true);
+        assert!(j["attendees"].is_null());
+        assert_eq!((j["location"]["displayName"].as_str(), j["location"]["locationEmailAddress"].as_str()), (Some("Rotem (F9-4P)"), Some("rotem@x")));
+        assert_eq!((j["start"]["dateTime"].as_str(), j["end"]["dateTime"].as_str()), (Some("2026-12-07T16:00:00"), Some("2026-12-07T16:30:00")));
+    }
+
     #[test]
     fn reads_a_meeting() {
         let v = serde_json::json!({"id": "E1", "subject": "Sync", "isOrganizer": true, "isOnlineMeeting": true, "type": "seriesMaster",
@@ -681,6 +709,15 @@ mod tests {
 
 #[cfg(test)]
 mod room_tests {
+    #[test]
+    fn slot_window_covers_whole_slots() {
+        let at = |h, m| chrono::NaiveDate::from_ymd_opt(2026, 12, 17).unwrap().and_hms_opt(h, m, 0).unwrap();
+        assert_eq!(super::slot_window(at(13, 35), at(14, 0)), (at(13, 30), at(14, 0))); // 25 min: widened to its slot
+        assert_eq!(super::slot_window(at(11, 0), at(11, 30)), (at(11, 0), at(11, 30))); // aligned: unchanged
+        assert_eq!(super::slot_window(at(16, 5), at(16, 30)), (at(16, 0), at(16, 30)));
+        assert_eq!(super::slot_window(at(9, 10), at(10, 40)), (at(9, 0), at(11, 0))); // both ends spill over
+    }
+
     #[test]
     fn overrides_file_parses() {
         let v: serde_json::Value = serde_json::from_str(super::ROOM_OVERRIDES).unwrap();

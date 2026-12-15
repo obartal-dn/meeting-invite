@@ -12,8 +12,10 @@ The `meetings-manager` MCP server talks to Outlook as the signed-in user. Use it
 - `resolve_person`: turn a name into an email and identity.
 - `availability`: check whether people are free in a window.
 - `free_slots`: find mutually free slots for a set of attendees.
-- `schedule_meeting`: create the meeting. **Sends real invites to attendees.**
-- `list_meetings`: list existing meetings (if the server exposes it).
+- `schedule_meeting`: create the meeting; `room: true` books a free room in the user's saved building, `room_id` a specific one. **Sends real invites to attendees.**
+- `list_meetings`: list existing meetings, with the ids `update_meeting` takes.
+- `find_rooms`: rooms in the saved building that fit, best first, free or busy for a slot.
+- `update_meeting`: move a meeting the user organizes, change its people, subject, description or room, or add Teams. `series: true` changes the whole series (time of day only). **Emails the update to every attendee.**
 
 ## Workflow
 
@@ -23,7 +25,15 @@ The `meetings-manager` MCP server talks to Outlook as the signed-in user. Use it
 4. Call `schedule_meeting` with `dry_run` first and show the user the result. Only after they confirm, call it again for real.
 5. Report the outcome (time, attendees, subject).
 
-Never call `schedule_meeting` for real without confirmation in this conversation: it emails other people.
+Never call `schedule_meeting` or `update_meeting` for real without confirmation in this conversation: both email other people.
+
+## Changing a meeting
+
+1. `list_meetings` for the days around it; pick the one the user means (`mine: true` only; ask if several match).
+2. If it moves, check the attendees with `free_slots` or `availability`. A booked room moves with it and must be free at the new time; the tool says so if it is not (then offer `room: true` for another room, or `no_room`).
+3. `update_meeting` with `dry_run: true`, show the user the `changes` list, then call it again for real after they confirm.
+
+Cancelling a meeting is not supported.
 
 ## Errors
 
